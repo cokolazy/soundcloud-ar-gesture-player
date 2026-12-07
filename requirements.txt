@@ -1,0 +1,7 @@
+opencv-python
+mediapipe
+websockets
+Pillow
+numpy
+
+# Optional audio-reactive + auto-audio MP4 muxing: pyaudiowpatch, imageio-ffmpeg

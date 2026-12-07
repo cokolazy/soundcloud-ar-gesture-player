@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+recordings/
+*.mp4
+*.wav
+stage*.png
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+node_modules/
