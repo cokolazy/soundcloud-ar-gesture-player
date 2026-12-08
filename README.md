@@ -1,33 +1,35 @@
-# SoundCloud AR Gesture Player
+# AR Music Gesture Player
 
-Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis webcam **60 FPS** (`OpenCV` + `MediaPipe`) yang terhubung real-time ke **SoundCloud Web Player** via ekstensi Chrome WebSocket.
+Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis webcam **60 FPS** (`OpenCV` + `MediaPipe`) yang terhubung real-time ke **SoundCloud**, **YouTube Music**, dan **Spotify Web** via ekstensi Chrome WebSocket.
 
 <!-- Preview Showcase Placeholder
-![SoundCloud AR Demo Preview](docs/preview.gif)
+![AR Music Gesture Player Demo Preview](docs/preview.gif)
 -->
 
 ## Fitur Unggulan
 
+- **Multi-Platform Browser Adapter**: Mendukung **SoundCloud** (`soundcloud.com`), **YouTube Music** (`music.youtube.com`), dan **Spotify Web** (`open.spotify.com`) dengan format WebSocket seragam (`ws://localhost:8765`).
 - **60 FPS Decoupled Pipeline**: `ThreadedCamera` (probe backend MSMF/DSHOW anti layar hitam) + `AsyncHandTracker` (MediaPipe VIDEO mode) + hybrid 60 FPS frame pacer.
 - **Native High-DPI 1080p**: UI crisp di `1280x720` (windowed) maupun `1920x1080` (fullscreen/maximized).
-- **Kinetic Wireframe Hand Tracker**: Jaring geometris real-time + reticle presisi per gestur tanpa blocking FPS.
+- **Dynamic Visual AR Engine (`t`)**: 3 tema instan — `MONOCHROME`, `DYNAMIC ALBUM` (warna aksen elegan diekstrak 1x per sampul + transisi EMA halus), dan `MINIMAL` — lengkap dengan **Kinetic Hand Trail** serta **Beat Micro-Particles**.
 - **2-Stage Spatial Browser**: **Magnetic Fisheye Wall** (hingga 35 kartu album, baris sisa rata tengah) ke **3-Card Cover Flow Carousel**.
-- **Audio-Reactive Minimalis**: Micro spectrum `1px` 20-band + subtle pulse wireframe tangan lewat Windows WASAPI loopback (`pyaudiowpatch`).
-- **Clean 60 FPS MP4 + Auto-Audio Muxing**: Rekam video demo bersih (tanpa telemetry FPS / badge `REC`) dengan anti A/V drift pacing dan muxing audio otomatis di background saat `ffmpeg` tersedia.
-- **Fast Camera Switch**: Pindah webcam secara instan lewat tombol `c` atau pilih langsung via `--cam <index>`.
+- **Audio-Reactive + Clean MP4 Muxing**: Micro spectrum `1px` 20-band lewat WASAPI loopback (`pyaudiowpatch`) serta rekam demo `1080p @ 60 FPS` bersih (`ffmpeg` muxing otomatis di background).
+- **Fast Camera Switch & Standalone Build**: Pindah webcam dengan tombol `c`, pilih kamera awal via `--cam <index>`, atau build `.exe` mandiri lewat `build_exe.bat`.
 
 ## Struktur Folder
 
 ```text
 .
-├── soundcloud_ar_player.py   # Aplikasi utama AR 60 FPS + WebSocket server
-├── soundcloud_extension/     # Chrome Extension (Manifest V3) untuk soundcloud.com
+├── soundcloud_ar_player.py       # Aplikasi utama AR 60 FPS + WebSocket server + Dynamic AR Engine
+├── soundcloud_extension/         # Chrome Extension (SoundCloud, YouTube Music, Spotify Web)
 │   ├── manifest.json
 │   └── content.js
-├── start_soundcloud_ar.bat   # Launcher Windows satu-klik (mendukung argumen CLI)
-├── test_gesture_toggle.py    # Unit test gestur, kamera, audio, muxer, & benchmark 1080p
-├── requirements.txt          # Dependensi Python inti + opsional audio/muxing
-├── hand_landmarker.task      # Model MediaPipe HandLandmarker
+├── ar_music_gesture_player.spec  # Konfigurasi PyInstaller --onedir
+├── build_exe.bat                 # Script build standalone dist/ARMusicGesturePlayer/
+├── start_soundcloud_ar.bat       # Launcher Windows satu-klik (mendukung --cam)
+├── test_gesture_toggle.py        # Unit test gestur, tema, kamera, muxer, & benchmark 1080p
+├── requirements.txt              # Dependensi Python inti + opsional audio/muxing
+├── hand_landmarker.task          # Model MediaPipe HandLandmarker
 └── .gitignore
 ```
 
@@ -44,13 +46,24 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 2. Pasang ekstensi Chrome:
    - Buka `chrome://extensions` dan aktifkan **Developer mode**.
    - Klik **Load unpacked** lalu pilih folder `soundcloud_extension/`.
-3. Buka [SoundCloud](https://soundcloud.com) di Chrome.
+3. Buka **SoundCloud**, **YouTube Music**, atau **Spotify Web** di Chrome.
 4. Jalankan aplikasi:
    - Klik ganda `start_soundcloud_ar.bat` (kamera default `#0`), atau
    - Lewat terminal untuk memilih kamera tertentu:
      ```bat
      start_soundcloud_ar.bat --cam 1
      ```
+
+## Build Standalone `.exe` (Windows)
+
+Untuk membagikan aplikasi sebagai file `.exe` mandiri tanpa mewajibkan pengguna menginstal Python:
+
+1. Pasang PyInstaller di environment Python Anda:
+   ```bat
+   pip install pyinstaller
+   ```
+2. Jalankan `build_exe.bat` (membaca `ar_music_gesture_player.spec` mode `--onedir`).
+3. Hasil build siap pakai berada di `dist\ARMusicGesturePlayer\ARMusicGesturePlayer.exe` (folder tersebut dapat di-zip lalu diunggah ke **GitHub Releases**; rekaman `recordings/` tetap tersimpan rapi di sebelah `.exe`).
 
 ## Hand Gestures
 
@@ -59,7 +72,7 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 | ✌️ **Peace** (Telunjuk + Tengah terbuka) | Player ↔ Wall / Carousel | Buka Magnetic Album Wall, atau kembali ke Player Card |
 | 🤏 **Pinch** (Cubit Ibu Jari + Telunjuk) | Album Wall | Kunci & buka album terpilih di 3-Card Carousel lalu putar track |
 | ☝️ **Tunjuk 1 Detik** (1 Telunjuk ke kartu kiri/kanan) | Carousel | Tahan 1.0 detik pada kartu samping untuk `<< PREV` / `NEXT >>` otomatis |
-| 🤟 **3 Jari** (Telunjuk + Tengah + Kelingking, jempol terlipat) | Semua Mode | Toggle **Play / Pause** track SoundCloud aktif |
+| 🤟 **3 Jari** (Telunjuk + Tengah + Kelingking, jempol terlipat) | Semua Mode | Toggle **Play / Pause** track aktif |
 | 👉 / 👈 **Pistol** (Telunjuk ke kanan/kiri) | Player | Lompat ke lagu **Next** / **Previous** |
 | ✋✋ **2 Telapak Tangan Diam (1 Detik)** | Semua Mode | Toggle **Gesture Control ON / OFF** |
 
@@ -68,9 +81,10 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 | Tombol | Fungsi |
 | :---: | :--- |
 | `f` | Toggle **Fullscreen Native High-DPI** (1080p) / Windowed |
+| `t` | Cycle preset tema visual (`MONOCHROME` -> `DYNAMIC ALBUM` -> `MINIMAL`) |
 | `c` | **Switch Camera** melingkar (`#0` -> `#1` -> ...) tanpa layar hitam |
 | `r` | Start / Stop **Clean MP4 Recording** (`recordings/soundcloud_ar_YYYYMMDD_HHMMSS.mp4` + auto audio mux) |
-| `a` | Toggle **Audio-Reactive** micro-spectrum & hand wireframe pulse ON / OFF |
+| `a` | Toggle **Audio-Reactive** micro-spectrum, wireframe pulse, & beat particles ON / OFF |
 | `p` | Toggle **Perf HUD** (`UI FPS \| CAM FPS \| MP ms`) di pojok kanan atas |
 | `g` | Cycle view mode manual (`Player` -> `Wall` -> `Carousel`) |
 | `m` | Toggle **Gesture Control ON / OFF** |

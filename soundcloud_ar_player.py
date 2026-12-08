@@ -19,6 +19,9 @@ import argparse
 import shutil
 import subprocess
 import wave
+import sys
+import random
+from collections import deque
 
 # Aktifkan DPI awareness di Windows agar fullscreen/maximize tidak di-stretch buram
 if os.name == "nt":
@@ -36,11 +39,31 @@ try:
 except ImportError:
     HAS_PIL = False
 
-WINDOW_NAME = "SoundCloud AR Gesture Player"
+WINDOW_NAME = "AR Music Gesture Player"
 TARGET_W, TARGET_H = 1280, 720
 MAX_GRID_ITEMS = 35
 TARGET_UI_FPS = 60.0
 AUDIO_NUM_BANDS = 20
+THEME_PRESETS = ("MONOCHROME", "DYNAMIC ALBUM", "MINIMAL")
+DEFAULT_ACCENT_BGR = (235, 235, 235)
+MAX_TRAIL_POINTS = 14
+MAX_BEAT_PARTICLES = 28
+
+def get_app_dir():
+    """Direktori output aplikasi (.exe dir saat frozen, script dir saat normal)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        return os.getcwd()
+
+def get_resource_path(relative_path):
+    """Lokasi aset read-only bundel (sys._MEIPASS saat frozen, fallback get_app_dir)."""
+    base_dir = getattr(sys, "_MEIPASS", None) if getattr(sys, "frozen", False) else None
+    if not base_dir:
+        base_dir = get_app_dir()
+    return os.path.join(base_dir, relative_path)
 
 # --- 1. STATE APLIKASI & CACHE SAMPUL ---
 now_playing = {
@@ -68,15 +91,116 @@ _corner_mask_cache = {}  # { radius: (tl_f, tr_f, bl_f, br_f, tl_b, tr_b, bl_b, 
 _corner_stack_cache = {}  # { radius: (fill_4, border_4) }
 _shadow_cache = {}  # { (w, h, radius, spread, strength_q): inv_u8_3ch }
 _measure_cache = {}  # { (text, size, semibold, mono, italic): (tw, th) }
+_accent_cache = {}  # { norm_cover_key: (b, g, r) }
+_glow_sprite_cache = {}  # { (gw, gh, b_q, g_q, r_q, i_q): uint8_bgr }
 _font_cache = {}  # { (size, semibold, mono, italic): ImageFont }
 _cjk_font_cache = {}  # { (size, semibold): ImageFont }
 _text_cache = {}  # { (text, size, semibold, mono, italic, color_bgr): (bgr_f32, alpha_f32) }
-_canvas_cache = {"frame_id": -1, "size": (0, 0), "dim_q": -1, "src_shape": None, "base": None, "out": None}
+_canvas_cache = {"frame_id": -1, "size": (0, 0), "dim_q": -1, "src_shape": None, "tint_key": None, "base": None, "out": None}
+
+def _build_glow_mask(size=128):
+    """Sprite mask radial Gaussian lembut (0.0 tepat di tepi luar) sekali saat startup."""
+    lin = np.linspace(-1.0, 1.0, size, dtype=np.float32)
+    gx, gy = np.meshgrid(lin, lin)
+    r2 = gx * gx + gy * gy
+    we = np.clip(1.0 - r2, 0.0, 1.0)
+    return np.exp(-r2 * 1.65) * (we ** 1.35)
+
+_GLOW_MASK_128 = _build_glow_mask(128)
+
+def draw_ambient_glow(canvas, cx, cy, radius_x, radius_y, color_bgr, intensity):
+    """Ambient radial glow zero-lag via cached sprite resize + additive blend ROI (< 0.5ms @ 1080p)."""
+    if canvas is None or intensity <= 0.01 or radius_x <= 1 or radius_y <= 1:
+        return
+    h, w = canvas.shape[:2]
+    gw = max(2, int(round(radius_x * 2)))
+    gh = max(2, int(round(radius_y * 2)))
+    sx1 = int(round(cx - gw * 0.5))
+    sy1 = int(round(cy - gh * 0.5))
+    sx2, sy2 = sx1 + gw, sy1 + gh
+    fx1, fy1 = max(0, sx1), max(0, sy1)
+    fx2, fy2 = min(w, sx2), min(h, sy2)
+    if fx1 >= fx2 or fy1 >= fy2:
+        return
+
+    b, g, r = int(color_bgr[0]), int(color_bgr[1]), int(color_bgr[2])
+    inten = max(0.0, min(1.0, float(intensity)))
+    skey = (gw, gh, b >> 2, g >> 2, r >> 2, int(round(inten * 25)))
+    g_big = _glow_sprite_cache.get(skey)
+    if g_big is None:
+        if len(_glow_sprite_cache) > 16:
+            _glow_sprite_cache.clear()
+        col_arr = np.array([float(b), float(g), float(r)], dtype=np.float32).reshape(1, 1, 3)
+        g128 = np.clip(_GLOW_MASK_128[:, :, None] * (col_arr * inten), 0, 255).astype(np.uint8)
+        g_big = cv2.resize(g128, (gw, gh), interpolation=cv2.INTER_LINEAR)
+        _glow_sprite_cache[skey] = g_big
+
+    sub = g_big[fy1 - sy1:fy2 - sy1, fx1 - sx1:fx2 - sx1]
+    roi = canvas[fy1:fy2, fx1:fx2]
+    cv2.add(roi, sub, dst=roi)
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="SoundCloud AR Gesture Player")
+    parser = argparse.ArgumentParser(description="AR Music Gesture Player")
     parser.add_argument("--cam", type=int, default=0, help="Indeks perangkat kamera (default: 0)")
     return parser.parse_args(argv)
+
+def extract_accent_color(bgr_img):
+    """Ekstrak warna aksen dominan kuat namun elegan dari sampul (32x32 HSV, fallback putih jika B&W)."""
+    if bgr_img is None or getattr(bgr_img, "size", 0) == 0:
+        return DEFAULT_ACCENT_BGR
+    small = cv2.resize(bgr_img, (32, 32), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    h_ch = hsv[:, :, 0].astype(np.float32)
+    s_ch = hsv[:, :, 1].astype(np.float32)
+    v_ch = hsv[:, :, 2].astype(np.float32)
+
+    valid = (v_ch >= 45.0) & (s_ch >= 42.0)
+    if int(np.count_nonzero(valid)) < 10:
+        return DEFAULT_ACCENT_BGR
+
+    vh = h_ch[valid]
+    vs = s_ch[valid]
+    vv = v_ch[valid]
+    weights = ((vs / 255.0) ** 1.4) * (vv / 255.0) + 0.05
+    bins = np.clip((vh / 15.0).astype(np.int32), 0, 11)
+    best_bin = 0
+    best_w = -1.0
+    for b_idx in range(12):
+        bw = float(np.sum(weights[bins == b_idx]))
+        if bw > best_w:
+            best_w = bw
+            best_bin = b_idx
+
+    sel = (bins == best_bin)
+    w_sel = weights[sel]
+    w_sum = max(1e-6, float(np.sum(w_sel)))
+    mean_h = float(np.sum(vh[sel] * w_sel) / w_sum)
+    mean_s = float(np.sum(vs[sel] * w_sel) / w_sum)
+    mean_v = float(np.sum(vv[sel] * w_sel) / w_sum)
+
+    # Boost warna jenuh secukupnya agar kontras di UI gelap tanpa menjadi neon menyilaukan
+    adj_h = int(round(max(0.0, min(179.0, mean_h))))
+    adj_s = int(round(max(125.0, min(215.0, mean_s * 1.05 + 42.0))))
+    adj_v = int(round(max(195.0, min(248.0, max(mean_v, 195.0)))))
+    hsv_px = np.uint8([[[adj_h, adj_s, adj_v]]])
+    bgr_px = cv2.cvtColor(hsv_px, cv2.COLOR_HSV2BGR)[0, 0]
+    return (int(bgr_px[0]), int(bgr_px[1]), int(bgr_px[2]))
+
+def get_cached_accent_color(url, bgr_img=None):
+    """Ambil/cache warna aksen sekali per sampul unik (zero per-frame overhead)."""
+    key = _norm_cover_key(url) or (url or "")
+    if key and key in _accent_cache:
+        return _accent_cache[key]
+    if bgr_img is None and url:
+        bgr_img = cover_cache.get(url)
+    if bgr_img is None:
+        return DEFAULT_ACCENT_BGR
+    accent = extract_accent_color(bgr_img)
+    if key:
+        if len(_accent_cache) > 128:
+            _accent_cache.clear()
+        _accent_cache[key] = accent
+    return accent
 
 pending_track_switch_until = 0.0
 carousel_manual_lock_until = 0.0
@@ -244,6 +368,12 @@ def apply_now_playing_payload(data, now_ts=None):
     if new_url and new_url != now_playing["cover_url"]:
         now_playing["cover_url"] = new_url
         url_to_download = new_url
+        if new_url in cover_cache:
+            ui_anim["target_accent_bgr"] = get_cached_accent_color(new_url, cover_cache[new_url])
+            ui_anim["_last_accent_url"] = new_url
+        else:
+            ui_anim["target_accent_bgr"] = DEFAULT_ACCENT_BGR
+            ui_anim["_last_accent_url"] = ""
 
     if incoming_sig != prev_np_sig:
         now_playing_seq += 1
@@ -266,6 +396,8 @@ def download_image(url, target_key=None):
     if url in cover_cache:
         if target_key == "now_playing":
             now_playing["cover_img"] = cv2.resize(cover_cache[url], (144, 144), interpolation=cv2.INTER_AREA)
+            ui_anim["target_accent_bgr"] = get_cached_accent_color(url, cover_cache[url])
+            ui_anim["_last_accent_url"] = url
         return
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -276,6 +408,8 @@ def download_image(url, target_key=None):
                 cover_cache[url] = img
                 if target_key == "now_playing":
                     now_playing["cover_img"] = cv2.resize(img, (144, 144), interpolation=cv2.INTER_AREA)
+                    ui_anim["target_accent_bgr"] = get_cached_accent_color(url, img)
+                    ui_anim["_last_accent_url"] = url
     except Exception as e:
         print(f"[COVER] Gagal memuat gambar: {e}")
 
@@ -579,23 +713,35 @@ def fit_frame_16_9(frame, target_w=TARGET_W, target_h=TARGET_H):
     interp = cv2.INTER_AREA if cropped.shape[1] > target_w else cv2.INTER_LINEAR
     return cv2.resize(cropped, (target_w, target_h), interpolation=interp)
 
-def prepare_canvas_frame(raw_frame, frame_id, canvas_w, canvas_h, dim_alpha=1.0):
-    """Cache frame kamera 1080p ter-upscale & peredupan di resolusi 720p agar loop 60 FPS ringan."""
+def prepare_canvas_frame(raw_frame, frame_id, canvas_w, canvas_h, dim_alpha=1.0, tint_bgr=None, tint_strength=0.0):
+    """Cache frame kamera 1080p ter-upscale, peredupan, & subtle tint di 720p agar loop 60 FPS ringan."""
     dim_q = max(40, min(100, int(round(dim_alpha * 100))))
+    t_s = max(0.0, min(0.12, float(tint_strength))) if tint_bgr is not None else 0.0
+    tint_key = (int(tint_bgr[0]) >> 3, int(tint_bgr[1]) >> 3, int(tint_bgr[2]) >> 3, int(round(t_s * 100))) if t_s > 0.005 else None
     src_shape = getattr(raw_frame, "shape", None)
     if (
         frame_id != _canvas_cache["frame_id"]
         or (canvas_w, canvas_h) != _canvas_cache["size"]
         or dim_q != _canvas_cache["dim_q"]
         or src_shape != _canvas_cache.get("src_shape")
+        or tint_key != _canvas_cache.get("tint_key")
         or _canvas_cache["base"] is None
     ):
-        src = cv2.convertScaleAbs(raw_frame, alpha=dim_q / 100.0, beta=0) if dim_q < 100 else raw_frame
+        eff_alpha = (dim_q / 100.0) * (1.0 - t_s if tint_key is not None else 1.0)
+        if eff_alpha < 0.999:
+            src = cv2.convertScaleAbs(raw_frame, alpha=eff_alpha, beta=0)
+        elif tint_key is not None:
+            src = raw_frame.copy()
+        else:
+            src = raw_frame
+        if tint_key is not None:
+            cv2.add(src, (float(tint_bgr[0]) * t_s, float(tint_bgr[1]) * t_s, float(tint_bgr[2]) * t_s, 0.0), dst=src)
         base = fit_frame_16_9(src, canvas_w, canvas_h)
         _canvas_cache["frame_id"] = frame_id
         _canvas_cache["size"] = (canvas_w, canvas_h)
         _canvas_cache["dim_q"] = dim_q
         _canvas_cache["src_shape"] = src_shape
+        _canvas_cache["tint_key"] = tint_key
         _canvas_cache["base"] = base
         if _canvas_cache["out"] is None or _canvas_cache["out"].shape != base.shape:
             _canvas_cache["out"] = np.empty_like(base)
@@ -610,6 +756,7 @@ def reset_canvas_cache():
     _canvas_cache["size"] = (0, 0)
     _canvas_cache["dim_q"] = -1
     _canvas_cache["src_shape"] = None
+    _canvas_cache["tint_key"] = None
     _canvas_cache["base"] = None
     _canvas_cache["out"] = None
 
@@ -856,11 +1003,12 @@ def _get_corner_stacks(radius):
     _corner_stack_cache[r] = pair
     return pair
 
-def _blend_rounded_surface(dst_roi, src_img, radius, alpha=1.0, border_alpha=0.0):
+def _blend_rounded_surface(dst_roi, src_img, radius, alpha=1.0, border_alpha=0.0, border_color=(255, 255, 255)):
     """9-slice fast rounded blend: 1x C++ SIMD full-rect blend + 1x vectorized 4-corner batch."""
     ph, pw = dst_roi.shape[:2]
     r = max(0, min(int(radius), pw // 2, ph // 2))
     has_border = border_alpha > 0.005
+    b_col = (int(border_color[0]), int(border_color[1]), int(border_color[2]))
 
     if r <= 0:
         if alpha >= 0.99:
@@ -871,7 +1019,7 @@ def _blend_rounded_surface(dst_roi, src_img, radius, alpha=1.0, border_alpha=0.0
             ba = min(1.0, border_alpha * alpha)
             for strip in (dst_roi[0:1, :], dst_roi[ph - 1:ph, :], dst_roi[1:ph - 1, 0:1], dst_roi[1:ph - 1, pw - 1:pw]):
                 if strip.size > 0:
-                    w_strip = np.full_like(strip, 255)
+                    w_strip = np.full(strip.shape, b_col, dtype=np.uint8)
                     cv2.addWeighted(w_strip, ba, strip, 1.0 - ba, 0, strip)
         return
 
@@ -900,7 +1048,8 @@ def _blend_rounded_surface(dst_roi, src_img, radius, alpha=1.0, border_alpha=0.0
     out_4 = orig_4 * (1.0 - fill_4) + blended_4 * fill_4
     if has_border:
         bm_4 = border_4 * ba_eff
-        out_4 = out_4 * (1.0 - bm_4) + 255.0 * bm_4
+        bc_arr = np.array(b_col, dtype=np.float32).reshape(1, 1, 1, 3)
+        out_4 = out_4 * (1.0 - bm_4) + bc_arr * bm_4
     out_u8 = np.clip(out_4, 0, 255).astype(np.uint8)
     dst_roi[0:r, 0:r] = out_u8[0]
     dst_roi[0:r, pw - r:pw] = out_u8[1]
@@ -912,7 +1061,7 @@ def _blend_rounded_surface(dst_roi, src_img, radius, alpha=1.0, border_alpha=0.0
         ba = min(1.0, ba_eff)
         for strip in (dst_roi[0:1, r:pw - r], dst_roi[ph - 1:ph, r:pw - r], dst_roi[r:ph - r, 0:1], dst_roi[r:ph - r, pw - 1:pw]):
             if strip.size > 0:
-                w_strip = np.full_like(strip, 255)
+                w_strip = np.full(strip.shape, b_col, dtype=np.uint8)
                 cv2.addWeighted(w_strip, ba, strip, 1.0 - ba, 0, strip)
 
 def _draw_soft_shadow(frame, x1, y1, x2, y2, radius=6, spread=7, offset_y=5, strength=0.30):
@@ -1012,8 +1161,8 @@ def draw_glass_panel(
             out = out * (1.0 - ba) + rim_arr.reshape(1, 1, 3) * ba
         frame[fy1:fy2, fx1:fx2] = np.clip(out, 0, 255).astype(np.uint8)
 
-def paste_image_safe(frame, img, x1, y1, size, radius=0, alpha=1.0, cache_url=None, brightness=1.0, border_alpha=0.0):
-    """Tempel gambar native (rounded corners + optional dim + subtle white border) aman di tepi layar."""
+def paste_image_safe(frame, img, x1, y1, size, radius=0, alpha=1.0, cache_url=None, brightness=1.0, border_alpha=0.0, border_color=(255, 255, 255)):
+    """Tempel gambar native (rounded corners + optional dim + hairline accent border) aman di tepi layar."""
     if alpha <= 0.02 or size <= 0 or img is None:
         return
     h, w = frame.shape[:2]
@@ -1051,7 +1200,7 @@ def paste_image_safe(frame, img, x1, y1, size, radius=0, alpha=1.0, cache_url=No
 
     roi = frame[fy1:fy2, fx1:fx2]
     if ix1 == 0 and iy1 == 0 and ix2 == size and iy2 == size:
-        _blend_rounded_surface(roi, src, radius, alpha=alpha, border_alpha=border_alpha)
+        _blend_rounded_surface(roi, src, radius, alpha=alpha, border_alpha=border_alpha, border_color=border_color)
         return
 
     fill_mask, border_mask = _get_rounded_mask(size, size, radius)
@@ -1061,6 +1210,7 @@ def paste_image_safe(frame, img, x1, y1, size, radius=0, alpha=1.0, cache_url=No
     f2 = f_sub[:, :, 0]
     b2 = b_sub[:, :, 0]
     has_border = border_alpha > 0.005
+    bc_arr = np.array(border_color, dtype=np.float32)
     interior = (f2 >= 0.999) & ((b2 <= 0.001) if has_border else True)
 
     if alpha >= 0.99:
@@ -1071,7 +1221,7 @@ def paste_image_safe(frame, img, x1, y1, size, radius=0, alpha=1.0, cache_url=No
             out_e = roi[edge].astype(np.float32) * (1.0 - fm) + src[edge].astype(np.float32) * fm
             if has_border:
                 bm = b2[edge][:, None] * border_alpha
-                out_e = out_e * (1.0 - bm) + 255.0 * bm
+                out_e = out_e * (1.0 - bm) + bc_arr * bm
             roi[edge] = np.clip(out_e, 0, 255).astype(np.uint8)
     else:
         # C++ SIMD fast path untuk interior + float blend hanya pada piksel sudut/border
@@ -1083,7 +1233,7 @@ def paste_image_safe(frame, img, x1, y1, size, radius=0, alpha=1.0, cache_url=No
             out_e = roi[edge].astype(np.float32) * (1.0 - fm) + src[edge].astype(np.float32) * fm
             if has_border:
                 bm = b2[edge][:, None] * (border_alpha * alpha)
-                out_e = out_e * (1.0 - bm) + 255.0 * bm
+                out_e = out_e * (1.0 - bm) + bc_arr * bm
             roi[edge] = np.clip(out_e, 0, 255).astype(np.uint8)
 
 def _blend_rect(frame, x1, y1, x2, y2, color, alpha):
@@ -1165,6 +1315,9 @@ ui_anim = {
     "card_alphas": [0.5] * MAX_GRID_ITEMS,
     "hover_label_anim": 0.0,
     "last_hovered_item": None,
+    "current_accent_bgr": [float(c) for c in DEFAULT_ACCENT_BGR],
+    "target_accent_bgr": DEFAULT_ACCENT_BGR,
+    "_last_accent_url": "",
     "gesture_hint": {
         "mode": None, "view_mode": "player", "pinch_dist": 1.0,
         "pistol_dir": None, "two_finger_pistol": False,
@@ -1173,7 +1326,28 @@ ui_anim = {
     },
 }
 
-def update_ui_anim(now, is_grid_open, info, is_pinching, mode=None, carousel_target=0, carousel_count=0, dt_override=None):
+def resolve_theme_cover_source(mode, items, carousel_idx, hovered_idx, locked_idx, info):
+    """Pilih sampul sumber aksen sesuai mode aktif: Carousel tengah -> Wall hover/lock -> now_playing."""
+    if mode == "carousel" and items:
+        c_item = items[int(carousel_idx) % len(items)]
+        c_url = c_item.get("cover") or ""
+        c_img = cover_cache.get(c_url) if c_url else None
+        if c_img is not None:
+            return c_url, c_img
+    elif mode == "wall" and items:
+        pick_i = locked_idx if (locked_idx is not None and 0 <= locked_idx < len(items)) else hovered_idx
+        if pick_i is not None and 0 <= pick_i < len(items):
+            w_url = items[pick_i].get("cover") or ""
+            w_img = cover_cache.get(w_url) if w_url else None
+            if w_img is not None:
+                return w_url, w_img
+    np_url = info.get("cover_url") or ""
+    np_img = cover_cache.get(np_url) if np_url else None
+    if np_img is None:
+        np_img = info.get("cover_img")
+    return np_url, np_img
+
+def update_ui_anim(now, is_grid_open, info, is_pinching, mode=None, carousel_target=0, carousel_count=0, dt_override=None, items=None, hovered_idx=-1, locked_idx=None):
     """Perbarui state interpolasi/easing UI & smooth local clock berbasis delta-time (dt)."""
     prev_t = ui_anim["last_time"]
     if dt_override is not None:
@@ -1235,10 +1409,124 @@ def update_ui_anim(now, is_grid_open, info, is_pinching, mode=None, carousel_tar
         ui_anim["display_progress"] = target_prog
     else:
         ui_anim["display_progress"] = exp_smooth(ui_anim["display_progress"], target_prog, 8.0, dt)
+
+    c_url, c_img = resolve_theme_cover_source(mode, items, carousel_target, hovered_idx, locked_idx, info)
+    if c_url != ui_anim.get("_last_accent_url", ""):
+        if c_img is not None:
+            ui_anim["target_accent_bgr"] = get_cached_accent_color(c_url or "_inline_", c_img)
+            ui_anim["_last_accent_url"] = c_url
+        elif not c_url:
+            ui_anim["target_accent_bgr"] = DEFAULT_ACCENT_BGR
+            ui_anim["_last_accent_url"] = ""
+    tgt_acc = ui_anim.get("target_accent_bgr", DEFAULT_ACCENT_BGR)
+    cur_acc = ui_anim.get("current_accent_bgr")
+    if not isinstance(cur_acc, list) or len(cur_acc) != 3:
+        cur_acc = [float(c) for c in DEFAULT_ACCENT_BGR]
+        ui_anim["current_accent_bgr"] = cur_acc
+    for ci in range(3):
+        cur_acc[ci] = exp_smooth(cur_acc[ci], float(tgt_acc[ci]), 7.5, dt)
     return dt
 
-def draw_audio_spectrum(frame, x1, x2, base_y, bands, ui_scale, max_h_px=14, alpha=0.55):
-    """Micro spectrum 1px putih tipis di atas progress bar saat audio-reactive aktif."""
+def get_theme_accent_bgr(theme_name):
+    """Kembalikan warna aksen aktif sesuai preset tema (DYNAMIC ALBUM -> accent sampul, lainnya putih)."""
+    if theme_name == "DYNAMIC ALBUM":
+        cur_acc = ui_anim.get("current_accent_bgr") or DEFAULT_ACCENT_BGR
+        return tuple(max(0, min(255, int(round(c)))) for c in cur_acc)
+    return (255, 255, 255)
+
+def update_hand_trail(trail, tip_pos, theme_name):
+    """Perbarui riwayat posisi telunjuk; kosongkan saat tangan hilang atau tema MINIMAL."""
+    if theme_name == "MINIMAL" or tip_pos is None:
+        trail.clear()
+        return
+    trail.append((float(tip_pos[0]), float(tip_pos[1])))
+
+def draw_hand_trail(frame, trail, ui_scale, accent_bgr=(255, 255, 255), theme_name="MONOCHROME"):
+    """Gambar kinetic hand trail tipis meruncing dalam 1 ROI blend (< 0.1ms @ 1080p)."""
+    if theme_name == "MINIMAL" or len(trail) < 2:
+        return
+    h, w = frame.shape[:2]
+    pts_list = list(trail)
+    xs = [p[0] for p in pts_list]
+    ys = [p[1] for p in pts_list]
+    pad = _sc(6, ui_scale)
+    rx1 = max(0, int(min(xs)) - pad)
+    ry1 = max(0, int(min(ys)) - pad)
+    rx2 = min(w, int(max(xs)) + pad + 1)
+    ry2 = min(h, int(max(ys)) + pad + 1)
+    if rx1 >= rx2 or ry1 >= ry2:
+        return
+
+    sub = frame[ry1:ry2, rx1:rx2].copy()
+    n = len(pts_list)
+    ab, ag, ar = int(accent_bgr[0]), int(accent_bgr[1]), int(accent_bgr[2])
+    bg = frame[ry1, rx1]
+    bb, bg_g, br = int(bg[0]), int(bg[1]), int(bg[2])
+    for i in range(n - 1):
+        t = (i + 1) / float(n - 1)
+        f_col = (
+            int(round(bb + (ab - bb) * (0.25 + 0.75 * t))),
+            int(round(bg_g + (ag - bg_g) * (0.25 + 0.75 * t))),
+            int(round(br + (ar - br) * (0.25 + 0.75 * t))),
+        )
+        p1 = (int(round(pts_list[i][0])) - rx1, int(round(pts_list[i][1])) - ry1)
+        p2 = (int(round(pts_list[i + 1][0])) - rx1, int(round(pts_list[i + 1][1])) - ry1)
+        thick = max(1, _sc(1.0 + 0.9 * t, ui_scale))
+        cv2.line(sub, p1, p2, f_col, thick, cv2.LINE_AA)
+    cv2.addWeighted(sub, 0.56, frame[ry1:ry2, rx1:rx2], 0.44, 0, frame[ry1:ry2, rx1:rx2])
+
+def update_beat_particles(particles, dt, audio_level, prev_level, origin_px, w, h, ui_scale, enabled=True, theme_name="MONOCHROME"):
+    """Update partikel mikro beat (pool maks 28, zero blur) yang melayang naik dan memudar."""
+    if theme_name == "MINIMAL":
+        particles.clear()
+        return 0.0
+    dt_c = max(0.001, min(0.05, float(dt)))
+    for i in range(len(particles) - 1, -1, -1):
+        p = particles[i]
+        p[0] += p[2] * dt_c
+        p[1] += p[3] * dt_c
+        p[4] -= dt_c
+        if p[4] <= 0.0 or p[1] < 0 or p[0] < 0 or p[0] >= w:
+            particles.pop(i)
+
+    lvl = max(0.0, min(1.0, float(audio_level)))
+    if enabled and (lvl - float(prev_level) > 0.06 or (lvl > 0.45 and len(particles) < 8)):
+        ox, oy = origin_px if origin_px is not None else (w * 0.5, h - _sc(64, ui_scale))
+        spawn_n = random.randint(2, 4)
+        for _ in range(spawn_n):
+            if len(particles) >= MAX_BEAT_PARTICLES:
+                break
+            px = float(ox) + random.uniform(-46.0, 46.0) * ui_scale
+            py = float(oy) + random.uniform(-16.0, 18.0) * ui_scale
+            vx = random.uniform(-18.0, 18.0) * ui_scale
+            vy = -random.uniform(34.0, 76.0) * ui_scale
+            max_l = random.uniform(0.55, 0.95)
+            sz = 1 if random.random() < 0.5 else 2
+            particles.append([px, py, vx, vy, max_l, max_l, sz])
+    return lvl
+
+def draw_beat_particles(frame, particles, ui_scale, accent_bgr=(255, 255, 255), theme_name="MONOCHROME"):
+    """Gambar partikel mikro beat ringan (<= 28 patch 1-2px) tanpa blur."""
+    if theme_name == "MINIMAL" or not particles:
+        return
+    h, w = frame.shape[:2]
+    ab, ag, ar = float(accent_bgr[0]), float(accent_bgr[1]), float(accent_bgr[2])
+    for p in particles:
+        ratio = max(0.0, min(1.0, p[4] / max(1e-4, p[5])))
+        a = 0.72 * (ratio * ratio)
+        if a <= 0.03:
+            continue
+        rad = max(1, int(round(p[6] * ui_scale)))
+        cx, cy = int(round(p[0])), int(round(p[1]))
+        x1, y1 = max(0, cx), max(0, cy)
+        x2, y2 = min(w, cx + rad), min(h, cy + rad)
+        if x1 >= x2 or y1 >= y2:
+            continue
+        roi = frame[y1:y2, x1:x2]
+        frame[y1:y2, x1:x2] = np.clip(roi.astype(np.float32) * (1.0 - a) + np.array([ab, ag, ar], dtype=np.float32) * a, 0, 255).astype(np.uint8)
+
+def draw_audio_spectrum(frame, x1, x2, base_y, bands, ui_scale, max_h_px=14, alpha=0.55, color=(255, 255, 255)):
+    """Micro spectrum 1px tipis di atas progress bar saat audio-reactive aktif."""
     if not bands or alpha <= 0.01 or (x2 - x1) < 20:
         return
     h, w = frame.shape[:2]
@@ -1254,19 +1542,20 @@ def draw_audio_spectrum(frame, x1, x2, base_y, bands, ui_scale, max_h_px=14, alp
     roi_h = y_bot - y_top
     sub = frame[y_top:y_bot, rx1:rx2].copy()
     span_w = max(1, rx2 - rx1 - 1)
+    line_col = (int(color[0]), int(color[1]), int(color[2]))
     for i in range(n):
         d = abs(2 * i - (n - 1)) // 2
         v = max(0.0, min(1.0, 0.65 * float(bands[d]) + 0.35 * float(bands[i])))
         bar_h = max(1, int(round(v * max_h)))
         bx = int(round((i + 0.5) * span_w / n))
         by_s = max(0, roi_h - bar_h)
-        cv2.line(sub, (bx, roi_h - 1), (bx, by_s), (255, 255, 255), 1, cv2.LINE_4)
+        cv2.line(sub, (bx, roi_h - 1), (bx, by_s), line_col, 1, cv2.LINE_4)
 
     eff_a = max(0.0, min(1.0, float(alpha)))
     cv2.addWeighted(sub, eff_a, frame[y_top:y_bot, rx1:rx2], 1.0 - eff_a, 0, frame[y_top:y_bot, rx1:rx2])
 
-def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None):
-    """Now Playing card ramping & minimal native High-DPI di bawah-tengah dengan garis progres putih 2px."""
+def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None, accent_bgr=None, theme_name="MONOCHROME"):
+    """Now Playing card ramping native High-DPI dengan perbedaan jelas MONOCHROME / DYNAMIC ALBUM / MINIMAL."""
     h, w = frame.shape[:2]
     e = ease_out_cubic(ui_anim["card_anim"])
     if e <= 0.02:
@@ -1281,10 +1570,17 @@ def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None):
 
     is_playing = bool(info.get("is_playing", False))
     dim = 1.0 if is_playing else 0.78
+    is_dynamic = (theme_name == "DYNAMIC ALBUM")
+    is_minimal = (theme_name == "MINIMAL")
+    bar_accent = accent_bgr if (is_dynamic and accent_bgr is not None) else (255, 255, 255)
+
+    if is_dynamic:
+        glow_i = (0.30 + 0.12 * max(0.0, min(1.0, float(audio_level)))) * e
+        draw_ambient_glow(frame, x1 + card_w // 2, y1 + card_h // 2, int(card_w * 0.58), int(card_h * 1.35), bar_accent, glow_i)
 
     draw_glass_panel(
         frame, x1, y1, x2, y2, radius=_sc(12, ui_scale), tint=(14, 15, 19), opacity=0.64,
-        border_alpha=0.10, alpha=e, shadow=True
+        border_alpha=0.0 if is_minimal else (0.24 if is_dynamic else 0.12), alpha=e, shadow=True
     )
 
     pad = _sc(13, ui_scale)
@@ -1295,9 +1591,11 @@ def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None):
     if cover_src is None:
         cover_src = info.get("cover_img")
     if cover_src is not None:
+        cov_b_alpha = 0.0 if is_minimal else (0.85 if is_dynamic else 0.42)
+        cov_b_col = bar_accent if is_dynamic else (255, 255, 255)
         paste_image_safe(
             frame, cover_src, cx, cy, cover_size, radius=max(4, _sc(6, ui_scale)), alpha=e,
-            cache_url=cover_url or None, brightness=dim
+            cache_url=cover_url or None, brightness=dim, border_alpha=cov_b_alpha, border_color=cov_b_col
         )
     else:
         _blend_rect(frame, cx, cy, cx + cover_size, cy + cover_size, (36, 38, 44), 0.75 * e)
@@ -1317,16 +1615,16 @@ def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None):
     draw_text(frame, title, tx, y1 + _sc(14, ui_scale), size=title_sz, color=title_col, semibold=True, alpha=e)
     draw_text(frame, artist, tx, y1 + _sc(38, ui_scale), size=artist_sz, color=(168, 172, 180), semibold=False, alpha=0.92 * e)
 
-    # Progress bar garis tipis warna putih bersih (proporsional High-DPI)
+    # Progress bar garis tipis warna aksen/putih bersih (proporsional High-DPI)
     progress = max(0.0, min(1.0, ui_anim["display_progress"]))
     bar_y = y1 + _sc(65, ui_scale)
     bar_h = max(2, _sc(2, ui_scale))
-    if is_playing and audio_level > 0.01 and audio_bands:
-        draw_audio_spectrum(frame, tx, right_x, bar_y - _sc(2, ui_scale), audio_bands, ui_scale, max_h_px=11, alpha=0.55 * e)
+    if (not is_minimal) and is_playing and audio_level > 0.01 and audio_bands:
+        draw_audio_spectrum(frame, tx, right_x, bar_y - _sc(2, ui_scale), audio_bands, ui_scale, max_h_px=11, alpha=0.55 * e, color=bar_accent)
     fill_x = tx + int(round((right_x - tx) * progress))
     _blend_rect(frame, tx, bar_y, right_x, bar_y + bar_h, (255, 255, 255), 0.16 * e)
     if fill_x > tx:
-        fill_col = (255, 255, 255) if is_playing else (188, 192, 198)
+        fill_col = bar_accent if is_playing else (188, 192, 198)
         _blend_rect(frame, tx, bar_y, fill_x, bar_y + bar_h, fill_col, 0.94 * e)
 
     if not is_playing:
@@ -1383,8 +1681,11 @@ def compute_grid_slot_center(idx, total, cols, margin_x, margin_top, cell_w, cel
     cy = int(round(margin_top + (r + 0.5) * cell_h))
     return cx, cy
 
-def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False):
+def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False, accent_bgr=None, theme_name="MONOCHROME"):
     """Stage 1 — Spatial Magnetic / Fisheye Album Wall (hingga 35 kartu) dengan Pinch Drift Lock."""
+    is_dynamic = (theme_name == "DYNAMIC ALBUM")
+    is_minimal = (theme_name == "MINIMAL")
+    hov_b_col = accent_bgr if (is_dynamic and accent_bgr is not None) else (255, 255, 255)
     h, w = frame.shape[:2]
     g_anim = ui_anim["grid_anim"]
     e = ease_out_cubic(g_anim)
@@ -1485,11 +1786,14 @@ def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False):
         url = item.get("cover", "")
         use_radius = card_radius if mag_t >= 0.16 else 0
         if url in cover_cache:
+            w_b_alpha = 0.0 if (is_minimal or i != hovered_idx) else ((0.88 * mag_t) if is_dynamic else (0.36 * mag_t))
             paste_image_safe(
                 frame, cover_cache[url], dx1, dy1, draw_size, radius=use_radius,
                 alpha=card_a, cache_url=url,
-                border_alpha=0.28 * mag_t if i == hovered_idx else 0.0
+                border_alpha=w_b_alpha, border_color=hov_b_col
             )
+            if is_dynamic and i == hovered_idx and mag_t > 0.2:
+                cv2.rectangle(frame, (dx1, dy1), (dx1 + draw_size - 1, dy1 + draw_size - 1), hov_b_col, 1, cv2.LINE_AA)
         else:
             _blend_rect(frame, dx1, dy1, dx1 + draw_size, dy1 + draw_size, (34, 36, 42), 0.65 * card_a)
 
@@ -1535,8 +1839,8 @@ def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False):
 
     return hovered_idx
 
-def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=False, audio_level=0.0, audio_bands=None):
-    """Stage 2 — 3-Card Cover Flow Carousel editorial native High-DPI dengan atomic metadata & point-hold."""
+def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=False, audio_level=0.0, audio_bands=None, accent_bgr=None, theme_name="MONOCHROME"):
+    """Stage 2 — 3-Card Cover Flow Carousel editorial native High-DPI dengan tema visual kontras."""
     h, w = frame.shape[:2]
     e = ease_out_cubic(ui_anim["carousel_anim"])
     if e <= 0.02:
@@ -1544,6 +1848,9 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
     cur_t = time.time() if now_ts is None else now_ts
 
     ui_scale = max(0.65, h / 720.0)
+    is_dynamic = (theme_name == "DYNAMIC ALBUM")
+    is_minimal = (theme_name == "MINIMAL")
+    bar_accent = accent_bgr if (is_dynamic and accent_bgr is not None) else (255, 255, 255)
     if not dim_applied:
         cv2.convertScaleAbs(frame, dst=frame, alpha=1.0 - 0.40 * e, beta=0)
 
@@ -1634,6 +1941,9 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
 
         item = visible_items[slot % n]
         is_center_card = center_focus > 0.5
+        if is_dynamic and is_center_card:
+            glow_i = (0.38 + 0.10 * max(0.0, min(1.0, float(audio_level)))) * e
+            draw_ambient_glow(frame, cx, cy_center, int(draw_size * 1.05), int(draw_size * 0.96), bar_accent, glow_i)
         use_np_source = is_center_card and center_synced
         url = (np_url or item.get("cover", "")) if use_np_source else item.get("cover", "")
         src = cover_cache.get(url) if url else None
@@ -1643,11 +1953,25 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
         show_paused_overlay = is_center_card and (not is_playing) and (not is_syncing)
         card_dim = 0.78 if show_paused_overlay else 1.0
         if src is not None:
+            if is_minimal:
+                c_b_alpha = 0.0
+                c_b_col = (255, 255, 255)
+            elif is_dynamic and is_center_card:
+                c_b_alpha = 0.86 * center_focus
+                c_b_col = bar_accent
+            elif is_dynamic:
+                c_b_alpha = 0.24 * side_hov
+                c_b_col = bar_accent
+            else:
+                c_b_alpha = max(0.32 * center_focus, 0.22 * side_hov)
+                c_b_col = (255, 255, 255)
             paste_image_safe(
                 frame, src, dx1, dy1, draw_size, radius=radius if center_focus > 0.25 else 0,
                 alpha=card_a, cache_url=url or None, brightness=card_dim,
-                border_alpha=max(0.14 * center_focus, 0.22 * side_hov)
+                border_alpha=c_b_alpha, border_color=c_b_col
             )
+            if is_dynamic and is_center_card:
+                cv2.rectangle(frame, (dx1, dy1), (dx1 + draw_size - 1, dy1 + draw_size - 1), bar_accent, 1, cv2.LINE_AA)
         else:
             _blend_rect(frame, dx1, dy1, dx1 + draw_size, dy1 + draw_size, (34, 36, 42), 0.72 * card_a)
 
@@ -1728,13 +2052,13 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
     bar_x2 = bar_x1 + bar_w
     bar_y = meta_y + _sc(34, ui_scale)
     bar_h = max(2, _sc(2, ui_scale))
-    if is_playing and audio_level > 0.01 and audio_bands:
-        draw_audio_spectrum(frame, bar_x1, bar_x2, bar_y - _sc(3, ui_scale), audio_bands, ui_scale, max_h_px=14, alpha=0.55 * e)
+    if (not is_minimal) and is_playing and audio_level > 0.01 and audio_bands:
+        draw_audio_spectrum(frame, bar_x1, bar_x2, bar_y - _sc(3, ui_scale), audio_bands, ui_scale, max_h_px=14, alpha=0.55 * e, color=bar_accent)
     fill_x = bar_x1 + int(round(bar_w * progress))
 
     _blend_rect(frame, bar_x1, bar_y, bar_x2, bar_y + bar_h, (255, 255, 255), 0.20 * e)
     if fill_x > bar_x1:
-        fill_col = (255, 255, 255) if (center_synced and is_playing) else (188, 192, 198)
+        fill_col = bar_accent if (center_synced and is_playing) else (188, 192, 198)
         _blend_rect(frame, bar_x1, bar_y, fill_x, bar_y + bar_h, fill_col, 0.95 * e)
 
     t_sz = _sc(11, ui_scale)
@@ -1748,22 +2072,32 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
             p_note = truncate_text(playing_note, int(w * 0.52), size=note_sz, italic=False)
             draw_text(frame, p_note, w // 2, time_y + _sc(15, ui_scale), size=note_sz, color=(166, 172, 184), alpha=0.72 * e, align="center", shadow=True, mono=True)
 
-def draw_hud(frame, is_connected, is_gesture_on):
-    """HUD pojok kiri atas super minimalis native High-DPI: nama platform dinamis + 1 titik mungil."""
+def draw_hud(frame, is_connected, is_gesture_on, accent_bgr=None, theme_name="MONOCHROME"):
+    """HUD pojok kiri atas native High-DPI menyesuaikan tema aktif (aksen / putih / fokus redup)."""
     ui_scale = max(0.65, frame.shape[0] / 720.0)
     plat = (now_playing.get("platform") or "SOUNDCLOUD").strip().upper()
+    is_dynamic = (theme_name == "DYNAMIC ALBUM")
+    is_minimal = (theme_name == "MINIMAL")
+
     if not is_connected:
         label = f"{plat}  ·  OFFLINE"
-        dot_col = (145, 150, 158)
+        dot_col = (120, 124, 132) if is_minimal else (145, 150, 158)
     elif not is_gesture_on:
         label = f"{plat}  ·  GESTURE OFF"
-        dot_col = (120, 175, 235)
+        dot_col = (110, 145, 190) if is_minimal else (120, 175, 235)
     else:
         label = plat
-        dot_col = (235, 240, 245)
+        if is_minimal:
+            dot_col = (160, 164, 172)
+        elif is_dynamic and accent_bgr is not None:
+            dot_col = (int(accent_bgr[0]), int(accent_bgr[1]), int(accent_bgr[2]))
+        else:
+            dot_col = (235, 240, 245)
 
-    cv2.circle(frame, (_sc(24, ui_scale), _sc(24, ui_scale)), max(3, _sc(3, ui_scale)), dot_col, -1, cv2.LINE_AA)
-    draw_text(frame, label, _sc(35, ui_scale), _sc(17, ui_scale), size=_sc(11, ui_scale), color=(235, 238, 244), semibold=False, alpha=0.80, shadow=True)
+    dot_r = max(2, _sc(2.2 if is_minimal else (3.6 if is_dynamic else 3.0), ui_scale))
+    txt_alpha = 0.38 if is_minimal else (0.86 if is_dynamic else 0.80)
+    cv2.circle(frame, (_sc(24, ui_scale), _sc(24, ui_scale)), dot_r, dot_col, -1, cv2.LINE_AA)
+    draw_text(frame, label, _sc(35, ui_scale), _sc(17, ui_scale), size=_sc(11, ui_scale), color=(235, 238, 244), semibold=False, alpha=txt_alpha, shadow=(not is_minimal))
 
 def draw_perf_hud(frame, ui_fps, cam_fps, mp_ms):
     """Mini telemetry FPS 1-baris monospace di pojok kanan atas (toggle tombol 'p')."""
@@ -1845,13 +2179,14 @@ def _draw_finger_crosshair(frame, px, py, ui_scale, box_half=7, color=(255, 255,
     cv2.line(frame, (cx, cy + bh + 1), (cx, cy + arm), color, 1, cv2.LINE_4)
     cv2.circle(frame, (cx, cy), max(2, _sc(2, ui_scale)), color, -1, cv2.LINE_4)
 
-def draw_hand_visual(frame, cursor_pos, palm_px, is_grid_open, is_pinching, now, audio_level=0.0):
-    """Kinetic Blob-Tracking Wireframe bersih (tanpa foto sampul) + active finger gesture highlights."""
+def draw_hand_visual(frame, cursor_pos, palm_px, is_grid_open, is_pinching, now, audio_level=0.0, accent_bgr=None, theme_name="MONOCHROME"):
+    """Wireframe Tracker: Kinetic penuh (MONOCHROME / DYNAMIC ALBUM) atau skeleton tipis ultra-bersih (MINIMAL)."""
     pts = smoothed_landmarks
     h, w = frame.shape[:2]
     ui_scale = max(0.65, h / 720.0)
     mono_sz = max(9, _sc(10, ui_scale))
     a_lvl = max(0.0, min(1.0, float(audio_level)))
+    is_minimal = (theme_name == "MINIMAL")
 
     if pts is None or len(pts) < 21:
         if is_grid_open and cursor_pos is not None:
@@ -1860,6 +2195,31 @@ def draw_hand_visual(frame, cursor_pos, palm_px, is_grid_open, is_pinching, now,
             half = _sc(13 - 6 * p, ui_scale)
             cv2.rectangle(frame, (cx - half, cy - half), (cx + half, cy + half), (255, 255, 255), 1, cv2.LINE_4)
             cv2.circle(frame, (cx, cy), max(2, _sc(2, ui_scale)), (255, 255, 255), -1, cv2.LINE_4)
+        return
+
+    if is_minimal:
+        # Mode MINIMAL Pure Focus: garis skeleton tipis + titik ujung jari kecil tanpa kotak/telemetry/pulse
+        m_alpha = 0.24 if is_grid_open else 0.42
+        xs_m = [pts[i][0] for i in range(21)]
+        ys_m = [pts[i][1] for i in range(21)]
+        pad_m = _sc(10, ui_scale)
+        rx1 = max(0, int(min(xs_m)) - pad_m)
+        ry1 = max(0, int(min(ys_m)) - pad_m)
+        rx2 = min(w, int(max(xs_m)) + pad_m)
+        ry2 = min(h, int(max(ys_m)) + pad_m)
+        if rx1 < rx2 and ry1 < ry2:
+            sub = frame[ry1:ry2, rx1:rx2].copy()
+            for a, b in HAND_CONNECTIONS:
+                p1 = (int(round(pts[a][0])) - rx1, int(round(pts[a][1])) - ry1)
+                p2 = (int(round(pts[b][0])) - rx1, int(round(pts[b][1])) - ry1)
+                cv2.line(sub, p1, p2, (255, 255, 255), 1, cv2.LINE_AA)
+            tip_r = max(2, _sc(2, ui_scale))
+            for tidx in (4, 8, 12, 16, 20):
+                tp = (int(round(pts[tidx][0])) - rx1, int(round(pts[tidx][1])) - ry1)
+                cv2.circle(sub, tp, tip_r, (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.addWeighted(sub, m_alpha, frame[ry1:ry2, rx1:rx2], 1.0 - m_alpha, 0, frame[ry1:ry2, rx1:rx2])
+        if is_grid_open and cursor_pos is not None:
+            cv2.circle(frame, (int(cursor_pos[0]), int(cursor_pos[1])), max(3, _sc(3, ui_scale)), (255, 255, 255), 1, cv2.LINE_AA)
         return
 
     hand_span = max(75.0 * ui_scale, math.hypot(pts[9][0] - pts[0][0], pts[9][1] - pts[0][1]))
@@ -1940,16 +2300,17 @@ def draw_hand_visual(frame, cursor_pos, palm_px, is_grid_open, is_pinching, now,
             if d < cross_thresh:
                 cross_pairs.append((d, a, b))
     cross_pairs.sort(key=lambda item: item[0])
+    cross_col = accent_bgr if (accent_bgr is not None) else (255, 255, 255)
     for _, a, b in cross_pairs[:8]:
         p1 = (int(round(pts[a][0])) - rx1, int(round(pts[a][1])) - ry1)
         p2 = (int(round(pts[b][0])) - rx1, int(round(pts[b][1])) - ry1)
-        cv2.line(sub, p1, p2, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.line(sub, p1, p2, cross_col, 1, cv2.LINE_AA)
 
     for idx, bx1, by1, bx2, by2 in small_boxes:
         cv2.rectangle(sub, (bx1 - rx1, by1 - ry1), (bx2 - rx1, by2 - ry1), (255, 255, 255), 1, cv2.LINE_4)
         if idx in (4, 8, 12, 16, 20):
             cx_s, cy_s = int(round(pts[idx][0])) - rx1, int(round(pts[idx][1])) - ry1
-            sub[max(0, cy_s - 1):cy_s + 2, max(0, cx_s - 1):cx_s + 2] = (255, 255, 255)
+            sub[max(0, cy_s - 1):cy_s + 2, max(0, cx_s - 1):cx_s + 2] = cross_col
 
     for _, bx1, by1, bx2, by2 in tall_boxes:
         cv2.rectangle(sub, (bx1 - rx1, by1 - ry1), (bx2 - rx1, by2 - ry1), (255, 255, 255), 1, cv2.LINE_4)
@@ -2850,7 +3211,7 @@ class AsyncVideoRecorder:
         return f_path
 
 # --- 4. SETUP MEDIAPIPE & MAIN LOOP ---
-base_options = python.BaseOptions(model_asset_path="hand_landmarker.task")
+base_options = python.BaseOptions(model_asset_path=get_resource_path("hand_landmarker.task"))
 options = vision.HandLandmarkerOptions(
     base_options=base_options,
     running_mode=vision.RunningMode.VIDEO,
@@ -2901,6 +3262,11 @@ gesture_enabled = True
 show_debug_skeleton = False
 show_perf_hud = False
 audio_reactive_enabled = True
+theme_index = 0
+current_theme = THEME_PRESETS[theme_index]
+hand_trail = deque(maxlen=MAX_TRAIL_POINTS)
+beat_particles = []
+prev_audio_level = 0.0
 is_fullscreen = False
 palm_hold_start = None
 PALM_HOLD_DURATION = 1.0
@@ -2924,7 +3290,7 @@ recorder = AsyncVideoRecorder(max_queue=120)
 
 cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
 cv2.resizeWindow(WINDOW_NAME, TARGET_W, TARGET_H)
-print(f"SoundCloud AR Gesture Player (60 FPS | Cam #{cli_args.cam}). Peace = Wall/Player | Cubit = Carousel | Tunjuk 1s = Next/Prev | 3 Jari = Play/Pause | 2 Telapak/'m' = ON/OFF | 'c'/'g'/'['/']'/'f'/'d'/'p'/'a'/'r'/'q'.")
+print(f"AR Music Gesture Player (60 FPS | Cam #{cli_args.cam}). Peace = Wall/Player | Cubit = Carousel | Tunjuk 1s = Next/Prev | 3 Jari = Play/Pause | 2 Telapak/'m' = ON/OFF | 'c'/'t'/'g'/'['/']'/'f'/'d'/'p'/'a'/'r'/'q'.")
 
 try:
     while cam.is_open():
@@ -3267,10 +3633,16 @@ try:
             "three_locked": bool(was_three_pause or (now - last_action_time <= THREE_COOLDOWN)),
             "is_playing": bool(now_playing.get("is_playing", False)),
         }
-        update_ui_anim(now, grid_open, now_playing, pinching, mode=view_mode, carousel_target=carousel_index, carousel_count=len(grid_items), dt_override=loop_dt)
+        update_ui_anim(
+            now, grid_open, now_playing, pinching, mode=view_mode,
+            carousel_target=carousel_index, carousel_count=len(grid_items), dt_override=loop_dt,
+            items=grid_items, hovered_idx=last_wall_hovered_idx, locked_idx=locked_wall_idx
+        )
 
+        active_accent = get_theme_accent_bgr(current_theme)
         bg_alpha = (1.0 - 0.28 * ease_out_cubic(ui_anim["grid_anim"])) * (1.0 - 0.40 * ease_out_cubic(ui_anim["carousel_anim"]))
-        frame = prepare_canvas_frame(raw_frame, frame_id, canvas_w, canvas_h, dim_alpha=bg_alpha)
+        atm_tint = 0.065 * max(ease_out_cubic(ui_anim["grid_anim"]), ease_out_cubic(ui_anim["carousel_anim"])) if current_theme == "DYNAMIC ALBUM" else 0.0
+        frame = prepare_canvas_frame(raw_frame, frame_id, canvas_w, canvas_h, dim_alpha=bg_alpha, tint_bgr=active_accent, tint_strength=atm_tint)
 
         if hands and gesture_enabled and not two_palms_still and show_debug_skeleton:
             dbg_hand = hands[0]
@@ -3284,21 +3656,37 @@ try:
         else:
             a_level, a_bands = 0.0, None
 
+        ui_scale_cur = max(0.65, h / 720.0)
+        tip_for_trail = (
+            smoothed_landmarks[8]
+            if (gesture_enabled and not two_palms_still and smoothed_landmarks is not None and len(smoothed_landmarks) > 8)
+            else None
+        )
+        update_hand_trail(hand_trail, tip_for_trail, current_theme)
+        particle_origin = palm_px if palm_px is not None else (w * 0.5, h - _sc(64, ui_scale_cur))
+        prev_audio_level = update_beat_particles(
+            beat_particles, loop_dt, a_level, prev_audio_level, particle_origin, w, h, ui_scale_cur,
+            enabled=bool(audio_reactive_enabled and now_playing.get("is_playing")),
+            theme_name=current_theme,
+        )
+        draw_beat_particles(frame, beat_particles, ui_scale_cur, accent_bgr=active_accent, theme_name=current_theme)
+
         if ui_anim["card_anim"] > 0.02:
-            draw_ar_card(frame, now_playing, audio_level=a_level, audio_bands=a_bands)
+            draw_ar_card(frame, now_playing, audio_level=a_level, audio_bands=a_bands, accent_bgr=active_accent, theme_name=current_theme)
 
         hovered_idx = -1
         if ui_anim["grid_anim"] > 0.02:
             wall_ptr = cursor_pos if view_mode == "wall" else None
-            hovered_idx = draw_ar_grid(frame, grid_items, wall_ptr, locked_idx=locked_wall_idx, dim_applied=True)
+            hovered_idx = draw_ar_grid(frame, grid_items, wall_ptr, locked_idx=locked_wall_idx, dim_applied=True, accent_bgr=active_accent, theme_name=current_theme)
             if view_mode == "wall" and locked_wall_idx is None:
                 last_wall_hovered_idx = hovered_idx
 
         if ui_anim["carousel_anim"] > 0.02:
-            draw_ar_carousel(frame, grid_items, now_playing, carousel_index, now_ts=now, dim_applied=True, audio_level=a_level, audio_bands=a_bands)
+            draw_ar_carousel(frame, grid_items, now_playing, carousel_index, now_ts=now, dim_applied=True, audio_level=a_level, audio_bands=a_bands, accent_bgr=active_accent, theme_name=current_theme)
 
         if gesture_enabled and not two_palms_still:
-            draw_hand_visual(frame, cursor_pos, palm_px, grid_open, pinching, now, audio_level=a_level)
+            draw_hand_trail(frame, hand_trail, ui_scale_cur, accent_bgr=active_accent, theme_name=current_theme)
+            draw_hand_visual(frame, cursor_pos, palm_px, grid_open, pinching, now, audio_level=a_level, accent_bgr=active_accent, theme_name=current_theme)
 
         # Stage 1 -> Stage 2: Cubit (Pinch) pada album yang terkunci/fokus di Wall -> masuk Carousel + grace 0.9s
         pick_wall_idx = locked_wall_idx if (locked_wall_idx is not None and 0 <= locked_wall_idx < len(grid_items)) else hovered_idx
@@ -3329,7 +3717,7 @@ try:
             draw_hold_ring(frame, two_palm_pxs, hold_ratio, gesture_enabled)
 
         # HUD Minimalis + Toast -> kirim frame bersih ke MP4 recorder SEBELUM overlay Perf HUD & REC badge
-        draw_hud(frame, bool(connected_clients), gesture_enabled)
+        draw_hud(frame, bool(connected_clients), gesture_enabled, accent_bgr=active_accent, theme_name=current_theme)
         draw_toast(frame, status_text, now - status_timer)
         if recorder.is_recording():
             recorder.submit(frame)
@@ -3367,7 +3755,7 @@ try:
                     status_text = "MUXING AUDIO..."
                 else:
                     rec_name = f"soundcloud_ar_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-                    rec_path = os.path.join("recordings", rec_name)
+                    rec_path = os.path.join(get_app_dir(), "recordings", rec_name)
                     if recorder.start(rec_path, w, h, fps=TARGET_UI_FPS, audio_analyzer=audio_analyzer):
                         status_text = f"REC {w}x{h} 60FPS"
                     else:
@@ -3379,6 +3767,14 @@ try:
                 else:
                     recorder.poll_status()
                     status_text = f"SAVED (VIDEO ONLY): {os.path.basename(saved)}" if saved else "REC STOPPED"
+            status_timer = now
+        elif key == ord('t'):
+            theme_index = (theme_index + 1) % len(THEME_PRESETS)
+            current_theme = THEME_PRESETS[theme_index]
+            if current_theme == "MINIMAL":
+                hand_trail.clear()
+                beat_particles.clear()
+            status_text = f"THEME: {current_theme}"
             status_timer = now
         elif key == ord('c'):
             if recorder.is_recording():

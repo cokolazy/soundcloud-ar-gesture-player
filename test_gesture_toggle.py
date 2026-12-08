@@ -3,14 +3,17 @@ import ast
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import types
 import wave
+from collections import deque
 from datetime import datetime
 import cv2
 import numpy as np
@@ -209,6 +212,9 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "pinch_anim": 0.0,
         "card_scales": [1.0] * 35, "card_alphas": [0.5] * 35,
         "hover_label_anim": 0.0, "last_hovered_item": None,
+        "current_accent_bgr": [235.0, 235.0, 235.0],
+        "target_accent_bgr": (235, 235, 235),
+        "_last_accent_url": "",
         "gesture_hint": {
             "mode": None, "view_mode": start_mode, "pinch_dist": 1.0,
             "pistol_dir": None, "two_finger_pistol": False,
@@ -217,7 +223,7 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         },
     }
 
-    def fake_update_anim(now, is_grid_open, info, is_pinching, mode=None, carousel_target=0, carousel_count=0, dt_override=None):
+    def fake_update_anim(now, is_grid_open, info, is_pinching, mode=None, carousel_target=0, carousel_count=0, dt_override=None, **k):
         m = mode if mode is not None else ("wall" if is_grid_open else "player")
         anim["card_anim"] = 1.0 if m == "player" else 0.0
         anim["grid_anim"] = 1.0 if m == "wall" else 0.0
@@ -277,22 +283,30 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
     fake_rec = FakeRecorder()
 
     ns = {
-        "WINDOW_NAME": "SoundCloud AR Gesture Player",
+        "WINDOW_NAME": "AR Music Gesture Player",
         "TARGET_UI_FPS": 60.0,
         "AUDIO_NUM_BANDS": 20,
+        "THEME_PRESETS": ("MONOCHROME", "DYNAMIC ALBUM", "MINIMAL"),
         "os": os, "datetime": datetime,
         "math": math, "re": re, "cam": fake_cam, "tracker": FakeTracker(),
         "audio_analyzer": FakeAudioAnalyzer(),
         "recorder": fake_rec,
         "pace_frame": lambda *a, **k: None,
         "reset_canvas_cache": lambda: None,
+        "get_app_dir": lambda: ".",
+        "_sc": lambda val, ui_scale: max(1, int(round(val * ui_scale))),
+        "get_theme_accent_bgr": lambda t: (255, 255, 255),
+        "update_hand_trail": lambda *a, **k: None,
+        "draw_hand_trail": lambda *a, **k: None,
+        "update_beat_particles": lambda *a, **k: 0.0,
+        "draw_beat_particles": lambda *a, **k: None,
         "time": types.SimpleNamespace(time=lambda: steps[idx[0]][0], perf_counter=lambda: steps[idx[0]][0]),
         "cv2": FakeCV2(),
         "mp": types.SimpleNamespace(Image=lambda **k: None, ImageFormat=types.SimpleNamespace(SRGB=0)),
         "HAND_CONNECTIONS": [(0, 1)],
         "ease_out_cubic": lambda x: 1.0 - (1.0 - max(0.0, min(1.0, x))) ** 3,
         "get_canvas_size": lambda is_fs: (1920, 1080) if is_fs else (1280, 720),
-        "prepare_canvas_frame": lambda raw_f, fid, cw, ch, dim_alpha=1.0: types.SimpleNamespace(shape=(ch, cw, 3)),
+        "prepare_canvas_frame": lambda raw_f, fid, cw, ch, dim_alpha=1.0, **k: types.SimpleNamespace(shape=(ch, cw, 3)),
         "last_action_time": 0, "last_toggle_time": 0, "COOLDOWN": 1.1, "THREE_COOLDOWN": 0.65, "TOGGLE_COOLDOWN": 1.4,
         "view_mode": start_mode, "grid_open": start_grid, "carousel_index": 0,
         "carousel_entry_grace_until": 0.0, "entry_point_lock": False,
@@ -307,7 +321,11 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "was_peace": False, "peace_on_frames": 0, "peace_off_frames": 0,
         "was_pistol": False, "pistol_dir": None, "pistol_on_frames": 0, "pistol_off_frames": 0,
         "gesture_enabled": True, "show_debug_skeleton": debug_skeleton, "show_perf_hud": False,
-        "audio_reactive_enabled": True, "is_fullscreen": False,
+        "audio_reactive_enabled": True,
+        "theme_index": 0, "current_theme": "MONOCHROME",
+        "hand_trail": deque(maxlen=14), "beat_particles": [[100.0, 100.0, 0.0, -20.0, 0.5, 0.8, 1]],
+        "prev_audio_level": 0.0,
+        "is_fullscreen": False,
         "palm_hold_start": None, "PALM_HOLD_DURATION": 1.0,
         "was_palm_toggle": False, "palm_off_frames": 0, "prev_two_palms": None, "last_two_palms_still": False,
         "last_det_seq": -1, "ui_fps": 60.0, "prev_loop_t": None,
@@ -324,8 +342,9 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "smoothed_landmarks": None, "landmark_speeds": [0.0] * 21, "tracker_session_id": 3910,
         "ui_anim": anim, "update_ui_anim": fake_update_anim,
         "draw_ar_grid": (
-            grid_hover_fn if grid_hover_fn is not None
-            else (lambda f, items, pos, locked_idx=None, dim_applied=False: locked_idx if locked_idx is not None else (2 if pos is not None else -1))
+            (lambda f, items, pos, locked_idx=None, dim_applied=False, **k: grid_hover_fn(f, items, pos, locked_idx=locked_idx, dim_applied=dim_applied))
+            if grid_hover_fn is not None
+            else (lambda f, items, pos, locked_idx=None, dim_applied=False, **k: locked_idx if locked_idx is not None else (2 if pos is not None else -1))
         ),
         "draw_ar_carousel": lambda *a, **k: None,
         "draw_ar_card": lambda f, info, **k: card_draws.__setitem__(0, card_draws[0] + 1),
@@ -735,6 +754,15 @@ assert cam_one_ns["status_text"] == "ONLY 1 CAMERA FOUND"
 cam_rec_ns, _, _, _, _, _ = run_sequence([(71.5, None, ord("r")), (71.6, None, ord("c")), (71.7, None, ord("r"))])
 assert cam_rec_ns["cam"].switch_calls == 0
 
+# Shortcut 't' Theme Preset cycle: MONOCHROME -> DYNAMIC ALBUM -> MINIMAL -> MONOCHROME (MINIMAL bersihkan trail & particles)
+t1_ns, _, _, _, _, _ = run_sequence([(71.8, None, ord("t"))])
+assert t1_ns["current_theme"] == "DYNAMIC ALBUM" and t1_ns["status_text"] == "THEME: DYNAMIC ALBUM"
+t2_ns, _, _, _, _, _ = run_sequence([(71.8, None, ord("t")), (71.82, None, ord("t"))])
+assert t2_ns["current_theme"] == "MINIMAL" and t2_ns["status_text"] == "THEME: MINIMAL"
+assert len(t2_ns["hand_trail"]) == 0 and len(t2_ns["beat_particles"]) == 0
+t3_ns, _, _, _, _, _ = run_sequence([(71.8, None, ord("t")), (71.82, None, ord("t")), (71.84, None, ord("t"))])
+assert t3_ns["current_theme"] == "MONOCHROME" and t3_ns["status_text"] == "THEME: MONOCHROME"
+
 trk_steps = [
     (72.0, make_hand("palm", palm_x=0.4), 255),
     (72.1, make_hand("palm", palm_x=0.5), 255),
@@ -760,6 +788,7 @@ ui_ns = {
     "cv2": cv2, "np": np, "math": math, "os": os, "re": re, "time": time,
     "threading": threading, "queue": queue, "datetime": datetime,
     "argparse": argparse, "shutil": shutil, "subprocess": subprocess, "wave": wave,
+    "sys": sys, "random": random, "deque": deque,
     "mp": types.SimpleNamespace(Image=lambda **k: k["data"], ImageFormat=types.SimpleNamespace(SRGB=0)),
 }
 for node in tree.body:
@@ -774,9 +803,36 @@ for node in tree.body:
             continue
         exec(compile(ast.Module(body=[node], type_ignores=[]), "<ui_test>", "exec"), ui_ns)
 
-assert ui_ns["WINDOW_NAME"] == "SoundCloud AR Gesture Player"
+assert ui_ns["WINDOW_NAME"] == "AR Music Gesture Player"
 assert ui_ns["parse_args"]([]).cam == 0
 assert ui_ns["parse_args"](["--cam", "2"]).cam == 2
+
+# Uji get_app_dir & get_resource_path di mode script biasa & simulasi PyInstaller frozen
+assert os.path.isdir(ui_ns["get_app_dir"]())
+assert ui_ns["get_resource_path"]("hand_landmarker.task").endswith("hand_landmarker.task")
+_orig_sys_mod = ui_ns["sys"]
+try:
+    ui_ns["sys"] = types.SimpleNamespace(
+        frozen=True,
+        _MEIPASS=r"C:\mock_meipass",
+        executable=r"C:\mock_dist\ARMusicGesturePlayer.exe",
+    )
+    assert ui_ns["get_app_dir"]() == r"C:\mock_dist"
+    assert ui_ns["get_resource_path"]("hand_landmarker.task") == os.path.join(r"C:\mock_meipass", "hand_landmarker.task")
+finally:
+    ui_ns["sys"] = _orig_sys_mod
+
+# Uji extract_accent_color: sampul berwarna vs sampul monokrom fallback putih lembut
+warm_img = np.full((64, 64, 3), (30, 60, 220), dtype=np.uint8)
+acc_warm = ui_ns["extract_accent_color"](warm_img)
+assert acc_warm[2] > acc_warm[0] + 40, f"Expected warm red accent, got BGR={acc_warm}"
+blue_img = np.full((64, 64, 3), (220, 90, 25), dtype=np.uint8)
+acc_blue = ui_ns["extract_accent_color"](blue_img)
+assert acc_blue[0] > acc_blue[2] + 40, f"Expected cool blue accent, got BGR={acc_blue}"
+gray_img = np.full((64, 64, 3), 120, dtype=np.uint8)
+dark_img = np.full((64, 64, 3), 20, dtype=np.uint8)
+assert ui_ns["extract_accent_color"](gray_img) == (235, 235, 235)
+assert ui_ns["extract_accent_color"](dark_img) == (235, 235, 235)
 
 # Uji worker thread AsyncHandTracker + shutdown bersih tanpa thread menggantung
 class FakeDetAsync:
@@ -1247,6 +1303,81 @@ t_pace = time.perf_counter()
 ui_ns["pace_frame"](t_pace, target_fps=200.0)
 assert (time.perf_counter() - t_pace) < 0.05
 
+# Uji Kinetic Hand Trail + Beat Micro-Particles + tema DYNAMIC ALBUM
+test_trail = deque(maxlen=14)
+for ti in range(14):
+    ui_ns["update_hand_trail"](test_trail, (760.0 + ti * 8.0, 360.0 - ti * 4.0), "DYNAMIC ALBUM")
+assert len(test_trail) == 14
+trail_fr = np.full((1080, 1920, 3), 50, dtype=np.uint8)
+ui_ns["draw_hand_trail"](trail_fr, test_trail, 1.5, accent_bgr=(80, 180, 235), theme_name="DYNAMIC ALBUM")
+assert int(np.max(trail_fr)) > 80
+
+test_particles = []
+p_prev = 0.0
+for _ in range(10):
+    p_prev = ui_ns["update_beat_particles"](
+        test_particles, 0.016, 0.72, 0.05, (960, 520), 1920, 1080, 1.5, enabled=True, theme_name="DYNAMIC ALBUM"
+    )
+assert 1 <= len(test_particles) <= 28
+part_fr = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+ui_ns["draw_beat_particles"](part_fr, test_particles, 1.5, accent_bgr=(80, 180, 235), theme_name="DYNAMIC ALBUM")
+assert int(np.max(part_fr)) > 45
+# Tema MINIMAL membersihkan trail & partikel
+ui_ns["update_hand_trail"](test_trail, (900.0, 400.0), "MINIMAL")
+ui_ns["update_beat_particles"](test_particles, 0.016, 0.8, 0.1, (960, 520), 1920, 1080, 1.5, enabled=True, theme_name="MINIMAL")
+assert len(test_trail) == 0 and len(test_particles) == 0
+
+# 1. draw_ambient_glow: aman di luar/tepi kanvas & menaikkan aksen belakang sampul pada DYNAMIC ALBUM
+edge_gl = np.full((100, 100, 3), 40, dtype=np.uint8)
+for ex, ey in ((-500, -500), (2500, 1500), (5, 5)):
+    ui_ns["draw_ambient_glow"](edge_gl, ex, ey, 80, 80, (40, 80, 235), 0.38)
+assert edge_gl.shape == (100, 100, 3)
+
+warm_accent = (40, 75, 235)
+ui_ns["ui_anim"]["carousel_anim"] = 1.0
+ui_ns["ui_anim"]["carousel_anim_pos"] = 0.0
+ui_ns["ui_anim"]["card_anim"] = 1.0
+car_glow_items = [{"index": 0, "id": "cg-0", "title": info["title"], "artist": info["artist"], "cover": info["cover_url"]}]
+fr_mono_car = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+fr_dyn_car = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+ui_ns["draw_ar_carousel"](fr_mono_car, car_glow_items, info, 0, now_ts=102.0, dim_applied=True, audio_level=0.7, audio_bands=aa_b1, accent_bgr=(255, 255, 255), theme_name="MONOCHROME")
+ui_ns["draw_ar_carousel"](fr_dyn_car, car_glow_items, info, 0, now_ts=102.0, dim_applied=True, audio_level=0.7, audio_bands=aa_b1, accent_bgr=warm_accent, theme_name="DYNAMIC ALBUM")
+# Area halo tepat di luar tepi kiri sampul tengah (y=420..520, x=560..690)
+halo_mono_r = float(np.mean(fr_mono_car[420:520, 560:690, 2]))
+halo_dyn_r = float(np.mean(fr_dyn_car[420:520, 560:690, 2]))
+assert halo_dyn_r > halo_mono_r + 15.0, f"Ambient glow not visible in halo region: mono={halo_mono_r:.1f} dyn={halo_dyn_r:.1f}"
+
+# 2. Smart Carousel color source: geser ke kartu merah / biru langsung mengubah target_accent_bgr tanpa menunggu now_playing
+blue_cov = np.full((120, 120, 3), (225, 85, 25), dtype=np.uint8)
+red_cov = np.full((120, 120, 3), (25, 70, 225), dtype=np.uint8)
+ui_ns["cover_cache"]["https://example.com/c_red.jpg"] = red_cov
+ui_ns["cover_cache"]["https://example.com/c_blue.jpg"] = blue_cov
+slide_items = [
+    {"index": 0, "id": "sr", "title": "Red Slide", "artist": "Art", "cover": "https://example.com/c_red.jpg"},
+    {"index": 1, "id": "sb", "title": "Blue Slide", "artist": "Art", "cover": "https://example.com/c_blue.jpg"},
+]
+ui_ns["ui_anim"]["_last_accent_url"] = ""
+ui_ns["update_ui_anim"](200.0, True, info, False, mode="carousel", carousel_target=0, carousel_count=2, items=slide_items)
+assert ui_ns["ui_anim"]["target_accent_bgr"][2] > ui_ns["ui_anim"]["target_accent_bgr"][0] + 40
+ui_ns["update_ui_anim"](200.05, True, info, False, mode="carousel", carousel_target=1, carousel_count=2, items=slide_items)
+assert ui_ns["ui_anim"]["target_accent_bgr"][0] > ui_ns["ui_anim"]["target_accent_bgr"][2] + 40
+
+# 3. Tema MINIMAL Pure Focus: skip spektrum audio + wireframe ultra-minimalis (jauh lebih sedikit piksel dibanding MONOCHROME)
+min_silent = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+min_loud = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+ui_ns["draw_ar_card"](min_silent, info, audio_level=0.0, audio_bands=None, theme_name="MINIMAL")
+ui_ns["draw_ar_card"](min_loud, info, audio_level=0.85, audio_bands=aa_b1, theme_name="MINIMAL")
+assert np.array_equal(min_silent, min_loud), "MINIMAL theme should not render audio spectrum bars"
+
+hand_mono_fr = np.full((1080, 1920, 3), 50, dtype=np.uint8)
+hand_min_fr = np.full((1080, 1920, 3), 50, dtype=np.uint8)
+ui_ns["ui_anim"]["gesture_hint"] = {"mode": None, "view_mode": "player", "pinch_dist": 0.2, "pistol_dir": None, "two_finger_pistol": False}
+ui_ns["draw_hand_visual"](hand_mono_fr, (844, 280), (958, 498), False, False, 102.0, theme_name="MONOCHROME")
+ui_ns["draw_hand_visual"](hand_min_fr, (844, 280), (958, 498), False, False, 102.0, theme_name="MINIMAL")
+diff_mono = int(np.count_nonzero(hand_mono_fr != 50))
+diff_min = int(np.count_nonzero(hand_min_fr != 50))
+assert 200 < diff_min < diff_mono * 0.65, f"MINIMAL hand should be much sparser than MONOCHROME: min={diff_min} mono={diff_mono}"
+
 # Kembalikan now_playing ke info untuk smoke test & benchmark 1080p
 ui_ns["now_playing"].update(info)
 ui_ns["now_playing"]["current_sec"] = 150.0
@@ -1280,50 +1411,61 @@ for mode, v_mode, pinch_d, p_dir, pt_t, pt_lock, playing_flag in (
     ui_ns["draw_hud"](fr, True, True)
     ui_ns["draw_toast"](fr, "PLAY / PAUSE", 0.3)
 
-# Warm 1080p end-to-end render benchmarks (cached canvas + pre-upscale dim + UI + wireframe + HUDs)
+# Warm 1080p end-to-end render benchmarks (DYNAMIC ALBUM + glow + atmospheric tint + trail + 16 particles)
 raw_bench_720 = np.full((720, 1280, 3), 80, dtype=np.uint8)
+bench_trail = deque([(800.0 + bi * 5.0, 300.0 - bi * 2.0) for bi in range(14)], maxlen=14)
+bench_parts = [[900.0 + bi * 4.0, 520.0 - bi * 3.0, 0.0, -40.0, 0.6, 0.8, 2] for bi in range(16)]
+bench_accent = (80, 165, 232)
 
 ui_ns["ui_anim"]["card_anim"] = 1.0
 ui_ns["ui_anim"]["grid_anim"] = 0.0
 ui_ns["ui_anim"]["carousel_anim"] = 0.0
 for _ in range(10):
     fr_p = ui_ns["prepare_canvas_frame"](raw_bench_720, 500, 1920, 1080, dim_alpha=1.0)
-    ui_ns["draw_ar_card"](fr_p, info)
-    ui_ns["draw_hand_visual"](fr_p, (844, 280), (958, 498), False, False, 103.0)
-    ui_ns["draw_hud"](fr_p, True, True)
+    ui_ns["draw_beat_particles"](fr_p, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_card"](fr_p, info, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_trail"](fr_p, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_visual"](fr_p, (844, 280), (958, 498), False, False, 103.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hud"](fr_p, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_perf_hud"](fr_p, 60.0, 30.0, 11.0)
 t0 = time.perf_counter()
 for _ in range(40):
     fr_p = ui_ns["prepare_canvas_frame"](raw_bench_720, 500, 1920, 1080, dim_alpha=1.0)
-    ui_ns["draw_ar_card"](fr_p, info)
-    ui_ns["draw_hand_visual"](fr_p, (844, 280), (958, 498), False, False, 103.0)
-    ui_ns["draw_hud"](fr_p, True, True)
+    ui_ns["draw_beat_particles"](fr_p, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_card"](fr_p, info, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_trail"](fr_p, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_visual"](fr_p, (844, 280), (958, 498), False, False, 103.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hud"](fr_p, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_perf_hud"](fr_p, 60.0, 30.0, 11.0)
 player_ms = (time.perf_counter() - t0) * 1000.0 / 40.0
 
 for k in range(25):
     ui_ns["update_ui_anim"](110.0 + k * 0.016, True, info, False, mode="wall", carousel_target=2, carousel_count=len(grid_sample))
-    fr_w = ui_ns["prepare_canvas_frame"](raw_bench_720, 501, 1920, 1080, dim_alpha=0.72)
-    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True)
+    fr_w = ui_ns["prepare_canvas_frame"](raw_bench_720, 501, 1920, 1080, dim_alpha=0.72, tint_bgr=bench_accent, tint_strength=0.065)
+    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
 t0 = time.perf_counter()
 for _ in range(40):
-    fr_w = ui_ns["prepare_canvas_frame"](raw_bench_720, 501, 1920, 1080, dim_alpha=0.72)
-    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True)
-    ui_ns["draw_hand_visual"](fr_w, (960, 540), (958, 498), True, False, 111.0)
-    ui_ns["draw_hud"](fr_w, True, True)
+    fr_w = ui_ns["prepare_canvas_frame"](raw_bench_720, 501, 1920, 1080, dim_alpha=0.72, tint_bgr=bench_accent, tint_strength=0.065)
+    ui_ns["draw_beat_particles"](fr_w, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_trail"](fr_w, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_visual"](fr_w, (960, 540), (958, 498), True, False, 111.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hud"](fr_w, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_perf_hud"](fr_w, 60.0, 30.0, 11.0)
 wall_ms = (time.perf_counter() - t0) * 1000.0 / 40.0
 
 for k in range(25):
     ui_ns["update_ui_anim"](120.0 + k * 0.016, True, info, False, mode="carousel", carousel_target=2, carousel_count=len(grid_sample))
-    fr_c = ui_ns["prepare_canvas_frame"](raw_bench_720, 502, 1920, 1080, dim_alpha=0.60)
-    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True)
+    fr_c = ui_ns["prepare_canvas_frame"](raw_bench_720, 502, 1920, 1080, dim_alpha=0.60, tint_bgr=bench_accent, tint_strength=0.065)
+    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
 t0 = time.perf_counter()
 for _ in range(40):
-    fr_c = ui_ns["prepare_canvas_frame"](raw_bench_720, 502, 1920, 1080, dim_alpha=0.60)
-    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True)
-    ui_ns["draw_hand_visual"](fr_c, (844, 280), (958, 498), True, False, 121.0)
-    ui_ns["draw_hud"](fr_c, True, True)
+    fr_c = ui_ns["prepare_canvas_frame"](raw_bench_720, 502, 1920, 1080, dim_alpha=0.60, tint_bgr=bench_accent, tint_strength=0.065)
+    ui_ns["draw_beat_particles"](fr_c, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_trail"](fr_c, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hand_visual"](fr_c, (844, 280), (958, 498), True, False, 121.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_hud"](fr_c, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_perf_hud"](fr_c, 60.0, 30.0, 11.0)
 car_ms = (time.perf_counter() - t0) * 1000.0 / 40.0
 
