@@ -12,9 +12,10 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 - **60 FPS Decoupled Pipeline**: `ThreadedCamera` (probe backend MSMF/DSHOW anti layar hitam) + `AsyncHandTracker` (MediaPipe VIDEO mode) + hybrid 60 FPS frame pacer.
 - **Native High-DPI 1080p**: UI crisp di `1280x720` (windowed) maupun `1920x1080` (fullscreen/maximized).
 - **Dynamic Visual AR Engine (`t`)**: 3 tema instan — `MONOCHROME`, `DYNAMIC ALBUM` (warna aksen elegan diekstrak 1x per sampul + transisi EMA halus), dan `MINIMAL` — lengkap dengan **Kinetic Hand Trail** serta **Beat Micro-Particles**.
-- **2-Stage Spatial Browser**: **Magnetic Fisheye Wall** (hingga 35 kartu album, baris sisa rata tengah) ke **3-Card Cover Flow Carousel**.
+- **2-Stage Spatial Browser (3D Cover Flow + Parallax)**: **Magnetic Fisheye Wall** (hingga 35 kartu album, baris sisa rata tengah) ke **3-Card 3D Perspective Cover Flow Carousel** (`cv2.warpPerspective` + directional shading + hand-driven multi-layer depth parallax).
+- **Live Synced Lyrics (`l`)**: Background **LRCLIB API** fetcher (zero dependensi eksternal) + fallback lirik DOM Spotify/YouTube Music, tampilan 2-baris editorial dengan fade-in 200ms (atau 1 baris fokus di tema `MINIMAL`).
 - **Audio-Reactive + Clean MP4 Muxing**: Micro spectrum `1px` 20-band lewat WASAPI loopback (`pyaudiowpatch`) serta rekam demo `1080p @ 60 FPS` bersih (`ffmpeg` muxing otomatis di background).
-- **Fast Camera Switch & Standalone Build**: Pindah webcam dengan tombol `c`, pilih kamera awal via `--cam <index>`, atau build `.exe` mandiri lewat `build_exe.bat`.
+- **Persistent Config, Help Overlay (`h`), & Standalone Build**: Menyimpan preferensi otomatis ke `config.json` di sebelah aplikasi/`.exe`, panel cheat sheet cepat (`h`), pindah webcam dengan `c` (atau `--cam <index>`), atau build `.exe` mandiri lewat `build_exe.bat`.
 
 ## Struktur Folder
 
@@ -80,6 +81,8 @@ Untuk membagikan aplikasi sebagai file `.exe` mandiri tanpa mewajibkan pengguna 
 
 | Tombol | Fungsi |
 | :---: | :--- |
+| `h` | Toggle **Help Overlay Cheat Sheet** (gestur tangan & shortcut keyboard) |
+| `l` | Toggle **Live Synced Lyrics Overlay** ON / OFF |
 | `f` | Toggle **Fullscreen Native High-DPI** (1080p) / Windowed |
 | `t` | Cycle preset tema visual (`MONOCHROME` -> `DYNAMIC ALBUM` -> `MINIMAL`) |
 | `c` | **Switch Camera** melingkar (`#0` -> `#1` -> ...) tanpa layar hitam |

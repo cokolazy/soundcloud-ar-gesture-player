@@ -1324,6 +1324,43 @@ function _spHandlePlayGridItem(data) {
     return { ok: true, method, title: entry.title };
 }
 
+function _getLiveDomLyric(platformOverride) {
+    try {
+        const plat = platformOverride || detectPlatform();
+        let el = null;
+        if (plat === "SPOTIFY") {
+            el = _queryFirst(document, [
+                '[data-testid="lyrics-line"][aria-current="true"]',
+                '[data-testid="lyrics-line"][data-active="true"]',
+                '[data-testid="lyrics-line"][class*="active" i]',
+                '[data-testid="fullscreen-lyric"][class*="active" i]'
+            ]);
+            if (!el && typeof document.querySelectorAll === "function") {
+                const lines = document.querySelectorAll('[data-testid="lyrics-line"]');
+                for (const node of lines) {
+                    const cls = typeof node.className === "string" ? node.className : "";
+                    if (/active|current/i.test(cls) || node.getAttribute("aria-current") === "true" || node.getAttribute("data-active") === "true") {
+                        el = node;
+                        break;
+                    }
+                }
+            }
+        } else if (plat === "YOUTUBE MUSIC") {
+            el = _queryFirst(document, [
+                'ytmusic-synced-lyrics-line-renderer[active]',
+                'ytmusic-synced-lyrics-line-renderer[aria-current="true"]',
+                '[class*="lyrics" i] [aria-current="true"]',
+                '.lyrics-line[active], yt-formatted-string.active-lyric'
+            ]);
+        }
+        if (!el) return "";
+        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        return txt.slice(0, 160);
+    } catch (_) {
+        return "";
+    }
+}
+
 // =========================================================================
 // UNIFIED PLATFORM ROUTER & WEBSOCKET BRIDGE
 // =========================================================================
@@ -1385,6 +1422,7 @@ function getNowPlaying(platformOverride) {
 
     const isPlaying = adapter.getIsPlaying();
     const { progress, currentStr, durationStr, currentSec, durationSec } = adapter.getPlaybackProgress();
+    const live_lyric = _getLiveDomLyric(adapter.name);
     return {
         type: "now_playing",
         title,
@@ -1396,6 +1434,7 @@ function getNowPlaying(platformOverride) {
         durationStr,
         currentSec,
         durationSec,
+        live_lyric,
         timestampMs: Date.now(),
         platform: adapter.name
     };
@@ -1536,7 +1575,8 @@ function sendNowPlaying(force = false) {
         data.isPlaying ? "1" : "0",
         data.currentStr,
         data.durationStr,
-        Math.round(data.progress * 1000)
+        Math.round(data.progress * 1000),
+        data.live_lyric || ""
     ].join('|');
     if (force || stateKey !== lastState) {
         lastState = stateKey;
@@ -1632,6 +1672,7 @@ if (typeof module !== "undefined" && module.exports) {
         extractArtworkUrl,
         normalizeCoverUrl,
         clickVisibleButton,
+        _getLiveDomLyric,
         ADAPTERS,
     };
 }

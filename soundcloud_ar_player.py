@@ -9,6 +9,7 @@ import threading
 import queue
 from datetime import datetime
 import urllib.request
+import urllib.parse
 import json
 import time
 import math
@@ -65,6 +66,68 @@ def get_resource_path(relative_path):
         base_dir = get_app_dir()
     return os.path.join(base_dir, relative_path)
 
+DEFAULT_USER_CONFIG = {
+    "theme": "MONOCHROME",
+    "cam_index": 0,
+    "audio_reactive_enabled": True,
+    "lyrics_enabled": True,
+    "show_wireframe": False,
+    "show_perf_hud": False,
+}
+
+def get_config_path():
+    """Lokasi file preferensi persisten config.json di sebelah script atau .exe."""
+    return os.path.join(get_app_dir(), "config.json")
+
+def _sanitize_user_config(raw):
+    cfg = dict(DEFAULT_USER_CONFIG)
+    if not isinstance(raw, dict):
+        return cfg
+    theme_val = str(raw.get("theme", cfg["theme"])).strip().upper()
+    if theme_val in THEME_PRESETS:
+        cfg["theme"] = theme_val
+    try:
+        cfg["cam_index"] = max(0, int(raw.get("cam_index", cfg["cam_index"])))
+    except (TypeError, ValueError):
+        cfg["cam_index"] = DEFAULT_USER_CONFIG["cam_index"]
+    for key in ("audio_reactive_enabled", "lyrics_enabled", "show_wireframe", "show_perf_hud"):
+        if key in raw:
+            cfg[key] = bool(raw[key])
+    return cfg
+
+def load_user_config(path=None):
+    """Muat preferensi pengguna dari config.json; fallback aman ke default bila hilang atau rusak."""
+    target = path or get_config_path()
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return dict(DEFAULT_USER_CONFIG)
+        return _sanitize_user_config(data)
+    except Exception:
+        return dict(DEFAULT_USER_CONFIG)
+
+def save_user_config(cfg, path=None):
+    """Simpan preferensi pengguna ke config.json secara atomik tanpa error crash."""
+    target = path or get_config_path()
+    clean = _sanitize_user_config(cfg)
+    tmp_path = f"{target}.tmp"
+    try:
+        parent = os.path.dirname(os.path.abspath(target))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(clean, f, indent=2)
+        os.replace(tmp_path, target)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False
+
 # --- 1. STATE APLIKASI & CACHE SAMPUL ---
 now_playing = {
     "title": "Menunggu SoundCloud...",
@@ -79,6 +142,7 @@ now_playing = {
     "current_str": "0:00",
     "duration_str": "0:00",
     "last_progress_sync_time": 0.0,
+    "live_lyric": "",
 }
 
 view_mode = "player"  # "player" | "wall" | "carousel"
@@ -93,6 +157,8 @@ _shadow_cache = {}  # { (w, h, radius, spread, strength_q): inv_u8_3ch }
 _measure_cache = {}  # { (text, size, semibold, mono, italic): (tw, th) }
 _accent_cache = {}  # { norm_cover_key: (b, g, r) }
 _glow_sprite_cache = {}  # { (gw, gh, b_q, g_q, r_q, i_q): uint8_bgr }
+_warp3d_cache = {}  # { (norm_key, angle_bin, size, bright_q): (warped_bgr, warped_alpha_u8) }
+_help_overlay_cache = {}  # { (w, h, theme_name): (px1, py1, panel_bgr, radius) }
 _font_cache = {}  # { (size, semibold, mono, italic): ImageFont }
 _cjk_font_cache = {}  # { (size, semibold): ImageFont }
 _text_cache = {}  # { (text, size, semibold, mono, italic, color_bgr): (bgr_f32, alpha_f32) }
@@ -139,10 +205,28 @@ def draw_ambient_glow(canvas, cx, cy, radius_x, radius_y, color_bgr, intensity):
     roi = canvas[fy1:fy2, fx1:fx2]
     cv2.add(roi, sub, dst=roi)
 
+class _ExplicitCamAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "cam_explicit", True)
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="AR Music Gesture Player")
-    parser.add_argument("--cam", type=int, default=0, help="Indeks perangkat kamera (default: 0)")
+    parser.set_defaults(cam_explicit=False)
+    parser.add_argument("--cam", type=int, default=0, action=_ExplicitCamAction, help="Indeks perangkat kamera (default: config.json / 0)")
     return parser.parse_args(argv)
+
+def resolve_startup_cam_index(cli_args_obj, user_cfg):
+    """Prioritaskan flag --cam eksplisit di atas nilai config.json."""
+    if getattr(cli_args_obj, "cam_explicit", False):
+        try:
+            return max(0, int(cli_args_obj.cam))
+        except (TypeError, ValueError):
+            return 0
+    try:
+        return max(0, int((user_cfg or {}).get("cam_index", 0)))
+    except (TypeError, ValueError):
+        return 0
 
 def extract_accent_color(bgr_img):
     """Ekstrak warna aksen dominan kuat namun elegan dari sampul (32x32 HSV, fallback putih jika B&W)."""
@@ -312,6 +396,7 @@ def begin_track_switch(now_ts):
     now_playing["current_str"] = "0:00"
     now_playing["duration_str"] = "--:--"
     now_playing["last_progress_sync_time"] = now_ts
+    now_playing["live_lyric"] = ""
     ui_anim["display_progress"] = 0.0
     ui_anim["display_current_sec"] = 0.0
 
@@ -363,6 +448,7 @@ def apply_now_playing_payload(data, now_ts=None):
     now_playing["current_str"] = data.get("currentStr") or format_time_sec(cur_sec)
     now_playing["duration_str"] = data.get("durationStr") or (format_time_sec(dur_sec) if dur_sec > 0 else "--:--")
     now_playing["last_progress_sync_time"] = ts
+    now_playing["live_lyric"] = str(data.get("live_lyric") or "").strip()[:160]
 
     url_to_download = ""
     if new_url and new_url != now_playing["cover_url"]:
@@ -428,8 +514,11 @@ async def ws_handler(websocket):
 
             if msg_type == "now_playing":
                 accepted, dl_url = apply_now_playing_payload(data)
-                if accepted and dl_url:
-                    threading.Thread(target=download_image, args=(dl_url, "now_playing"), daemon=True).start()
+                if accepted:
+                    if dl_url:
+                        threading.Thread(target=download_image, args=(dl_url, "now_playing"), daemon=True).start()
+                    if "lyrics_manager" in globals() and lyrics_manager is not None:
+                        lyrics_manager.request_track(now_playing.get("artist", ""), now_playing.get("title", ""))
 
             elif msg_type == "grid_items":
                 if apply_grid_items_payload(data.get("items", [])):
@@ -1236,6 +1325,106 @@ def paste_image_safe(frame, img, x1, y1, size, radius=0, alpha=1.0, cache_url=No
                 out_e = out_e * (1.0 - bm) + bc_arr * bm
             roi[edge] = np.clip(out_e, 0, 255).astype(np.uint8)
 
+def warp_cover_3d(src_bgr, size, angle_deg, cache_url=None, brightness=1.0):
+    """Proyeksi 3D perspektif sumbu-Y bergaya Cover Flow + directional shading, ter-cache 2° bin."""
+    size = max(16, int(size))
+    ang_clamped = max(-40.0, min(40.0, float(angle_deg)))
+    angle_bin = int(round(ang_clamped / 2.0) * 2)
+    bright_q = int(round(max(0.2, min(1.0, float(brightness))) * 20))
+    norm_key = (_norm_cover_key(cache_url) or cache_url) if cache_url else None
+    ckey = (norm_key, angle_bin, size, bright_q) if norm_key else None
+    if ckey and ckey in _warp3d_cache:
+        return _warp3d_cache[ckey]
+
+    interp = cv2.INTER_AREA if src_bgr.shape[0] > size else cv2.INTER_LINEAR
+    resized = cv2.resize(src_bgr, (size, size), interpolation=interp)
+    if bright_q < 20:
+        resized = cv2.convertScaleAbs(resized, alpha=bright_q / 20.0, beta=0)
+
+    abs_ang = abs(angle_bin)
+    t = min(1.0, abs_ang / 40.0)
+    if angle_bin < 0:
+        grad = np.linspace(1.0 - 0.36 * t, 1.0, size, dtype=np.float32)
+    elif angle_bin > 0:
+        grad = np.linspace(1.0, 1.0 - 0.36 * t, size, dtype=np.float32)
+    else:
+        grad = None
+
+    if grad is not None:
+        shaded = np.clip(resized.astype(np.float32) * grad[None, :, None], 0, 255).astype(np.uint8)
+    else:
+        shaded = resized
+
+    if abs_ang < 2:
+        res = (shaded, np.full((size, size), 255, dtype=np.uint8))
+    else:
+        rad = math.radians(abs_ang)
+        x_inset = min(size // 4, max(2, int(round(size * (1.0 - math.cos(rad)) * 0.44))))
+        y_inset = min(size // 4, max(2, int(round(size * math.sin(rad) * 0.24))))
+        src_pts = np.array([[0, 0], [size - 1, 0], [size - 1, size - 1], [0, size - 1]], dtype=np.float32)
+        if angle_bin < 0:
+            dst_pts = np.array(
+                [[x_inset, y_inset], [size - 1, 0], [size - 1, size - 1], [x_inset, size - 1 - y_inset]],
+                dtype=np.float32,
+            )
+        else:
+            dst_pts = np.array(
+                [[0, 0], [size - 1 - x_inset, y_inset], [size - 1 - x_inset, size - 1 - y_inset], [0, size - 1]],
+                dtype=np.float32,
+            )
+        M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        warped_bgr = cv2.warpPerspective(
+            shaded, M, (size, size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
+        )
+        src_mask = np.full((size, size), 255, dtype=np.uint8)
+        warped_alpha = cv2.warpPerspective(
+            src_mask, M, (size, size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        )
+        res = (warped_bgr, warped_alpha)
+
+    if ckey:
+        if len(_warp3d_cache) > 96:
+            _warp3d_cache.clear()
+        _warp3d_cache[ckey] = res
+    return res
+
+def paste_warped_cover_3d(frame, src_bgr, x1, y1, size, angle_deg, alpha=1.0, cache_url=None, brightness=1.0, border_alpha=0.0, border_color=(255, 255, 255)):
+    """Tempel sampul 3D ter-warp beserta alpha mask trapesium secara cepat via ROI blend."""
+    if alpha <= 0.02 or size <= 0 or src_bgr is None:
+        return
+    h, w = frame.shape[:2]
+    x1, y1, size = int(x1), int(y1), int(size)
+    fx1, fy1 = max(0, x1), max(0, y1)
+    fx2, fy2 = min(w, x1 + size), min(h, y1 + size)
+    if fx1 >= fx2 or fy1 >= fy2:
+        return
+
+    w_bgr, w_alpha = warp_cover_3d(src_bgr, size, angle_deg, cache_url=cache_url, brightness=brightness)
+    ix1, iy1 = fx1 - x1, fy1 - y1
+    ix2, iy2 = ix1 + (fx2 - fx1), iy1 + (fy2 - fy1)
+    s_bgr = w_bgr[iy1:iy2, ix1:ix2]
+    s_alpha = w_alpha[iy1:iy2, ix1:ix2]
+    eff_a = max(0.0, min(1.0, float(alpha))) / 255.0
+    w_src = s_alpha.astype(np.float32) * eff_a
+    w_dst = 1.0 - w_src
+    roi = frame[fy1:fy2, fx1:fx2]
+    blended = cv2.blendLinear(s_bgr, roi, w_src, w_dst)
+    np.copyto(roi, blended)
+
+    if border_alpha > 0.08:
+        abs_ang = min(40, int(abs(round(angle_deg / 2.0) * 2)))
+        if abs_ang >= 2:
+            rad = math.radians(abs_ang)
+            x_inset = min(size // 4, max(2, int(round(size * (1.0 - math.cos(rad)) * 0.44))))
+            y_inset = min(size // 4, max(2, int(round(size * math.sin(rad) * 0.24))))
+            if angle_deg < 0:
+                pts = np.array([[x1 + x_inset, y1 + y_inset], [x1 + size - 1, y1], [x1 + size - 1, y1 + size - 1], [x1 + x_inset, y1 + size - 1 - y_inset]], dtype=np.int32)
+            else:
+                pts = np.array([[x1, y1], [x1 + size - 1 - x_inset, y1 + y_inset], [x1 + size - 1 - x_inset, y1 + size - 1 - y_inset], [x1, y1 + size - 1]], dtype=np.int32)
+            b_eff = max(0.0, min(1.0, float(border_alpha) * float(alpha)))
+            b_col = (int(border_color[0] * b_eff), int(border_color[1] * b_eff), int(border_color[2] * b_eff))
+            cv2.polylines(frame, [pts], True, b_col, 1, cv2.LINE_AA)
+
 def _blend_rect(frame, x1, y1, x2, y2, color, alpha):
     if alpha <= 0.01 or x2 <= x1 or y2 <= y1:
         return
@@ -1318,6 +1507,9 @@ ui_anim = {
     "current_accent_bgr": [float(c) for c in DEFAULT_ACCENT_BGR],
     "target_accent_bgr": DEFAULT_ACCENT_BGR,
     "_last_accent_url": "",
+    "last_lyric_line": "",
+    "lyric_fade": 1.0,
+    "player_lyrics_lift": 0.0,
     "gesture_hint": {
         "mode": None, "view_mode": "player", "pinch_dist": 1.0,
         "pistol_dir": None, "two_finger_pistol": False,
@@ -1398,9 +1590,13 @@ def update_ui_anim(now, is_grid_open, info, is_pinching, mode=None, carousel_tar
             ui_anim["display_current_sec"] = max(0.0, ui_anim["display_current_sec"] + drift * 0.55)
         ui_anim["_last_clock_sync_time"] = sync_ts
 
-    if is_playing and dur_sec > 0.0:
-        ui_anim["display_current_sec"] = min(dur_sec, ui_anim["display_current_sec"] + dt)
-        target_prog = max(0.0, min(1.0, ui_anim["display_current_sec"] / dur_sec))
+    if is_playing:
+        ui_anim["display_current_sec"] = ui_anim["display_current_sec"] + dt
+        if dur_sec > 0.0:
+            ui_anim["display_current_sec"] = min(dur_sec, ui_anim["display_current_sec"])
+            target_prog = max(0.0, min(1.0, ui_anim["display_current_sec"] / dur_sec))
+        else:
+            target_prog = max(0.0, min(1.0, float(info.get("progress", 0.0))))
     else:
         ui_anim["display_current_sec"] = raw_cur_sec
         target_prog = max(0.0, min(1.0, float(info.get("progress", 0.0))))
@@ -1433,6 +1629,392 @@ def get_theme_accent_bgr(theme_name):
         cur_acc = ui_anim.get("current_accent_bgr") or DEFAULT_ACCENT_BGR
         return tuple(max(0, min(255, int(round(c)))) for c in cur_acc)
     return (255, 255, 255)
+
+def update_hand_parallax(px_cur, py_cur, norm_x, norm_y, dt, theme_name="MONOCHROME"):
+    """Haluskan offset parallax (-1..+1) mengikuti posisi tangan; kembali ke 0 saat tangan hilang."""
+    clamped_dt = max(0.001, min(0.05, float(dt)))
+    if norm_x is None or norm_y is None:
+        tx, ty = 0.0, 0.0
+        rate = 5.5
+    else:
+        tx = max(-1.0, min(1.0, (float(norm_x) - 0.5) * 2.0))
+        ty = max(-1.0, min(1.0, (float(norm_y) - 0.5) * 2.0))
+        if theme_name == "MINIMAL":
+            tx *= 0.15
+            ty *= 0.15
+        rate = 7.5
+    nx = exp_smooth(float(px_cur), tx, rate, clamped_dt)
+    ny = exp_smooth(float(py_cur), ty, rate, clamped_dt)
+    if tx == 0.0 and abs(nx) < 1e-4:
+        nx = 0.0
+    if ty == 0.0 and abs(ny) < 1e-4:
+        ny = 0.0
+    return (max(-1.0, min(1.0, nx)), max(-1.0, min(1.0, ny)))
+
+_LYRIC_TAG_RE = re.compile(
+    r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video)?|audio|lyrics?|lyric\s*video|remaster(?:ed)?(?:\s*\d{4})?|visualizer|live(?:\s+at\s+[^\)\]]+)?|explicit|clean|hd|hq|4k|slowed[^)\]]*|sped\s*up[^)\]]*)[\)\]]",
+    re.IGNORECASE,
+)
+_LYRIC_FEAT_RE = re.compile(r"\s*[\(\[]?\b(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]?", re.IGNORECASE)
+_LRC_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+
+def clean_track_query(title, artist=""):
+    """Bersihkan tag YouTube/SoundCloud sebelum query lirik LRCLIB."""
+    t = _LYRIC_TAG_RE.sub("", str(title or ""))
+    t = _LYRIC_FEAT_RE.sub("", t)
+    t = re.sub(r"\s+", " ", t).strip(" -|·")
+    a = _LYRIC_FEAT_RE.sub("", str(artist or ""))
+    a = re.sub(r"\s+", " ", a).strip(" -|·")
+    if not a and " - " in t:
+        parts = t.split(" - ", 1)
+        if len(parts[0].strip()) >= 2 and len(parts[1].strip()) >= 2:
+            a = parts[0].strip()
+            t = parts[1].strip()
+    return a, t
+
+def parse_lrc_lines(lrc_text):
+    """Parse teks .lrc [mm:ss.xx] (termasuk multi-timestamp) menjadi [(seconds, text), ...] terurut."""
+    if not lrc_text:
+        return []
+    entries = []
+    for raw_line in str(lrc_text).splitlines():
+        matches = list(_LRC_TS_RE.finditer(raw_line))
+        if not matches:
+            continue
+        lyric_txt = _LRC_TS_RE.sub("", raw_line).strip()
+        if not lyric_txt:
+            continue
+        for m in matches:
+            mins = int(m.group(1))
+            secs = int(m.group(2))
+            frac_s = m.group(3)
+            if not frac_s:
+                frac = 0.0
+            elif len(frac_s) == 3:
+                frac = int(frac_s) / 1000.0
+            elif len(frac_s) == 2:
+                frac = int(frac_s) / 100.0
+            else:
+                frac = int(frac_s) / 10.0
+            total_sec = mins * 60.0 + secs + frac
+            entries.append((total_sec, lyric_txt))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+def lookup_synced_lyric_lines(lines, elapsed_sec):
+    """Cari (active_line, next_line) dari daftar LRC terurut pada timestamp tertentu."""
+    if not lines:
+        return "", ""
+    t = float(elapsed_sec or 0.0) + 0.12
+    first_t = lines[0][0]
+    if t < first_t:
+        if (first_t - t) <= 4.0:
+            return "", lines[0][1]
+        return "", ""
+    active_idx = 0
+    for i, (ts, _) in enumerate(lines):
+        if ts <= t:
+            active_idx = i
+        else:
+            break
+    active_line = lines[active_idx][1]
+    next_line = lines[active_idx + 1][1] if (active_idx + 1) < len(lines) else ""
+    return active_line, next_line
+
+class AsyncLyricsManager:
+    """Fetcher lirik sinkron LRCLIB asinkron di background thread dengan cache per lagu."""
+    def __init__(self, timeout=4.0, opener=None):
+        self._timeout = float(timeout)
+        self._opener = opener if opener is not None else urllib.request.urlopen
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._cache = {}
+        self._current_key = ("", "")
+        self._pending = None
+        self._running = False
+        self._thread = None
+
+    def start(self):
+        if self._running:
+            return self
+        self._running = True
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._running = False
+        self._event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def request_track(self, artist, title):
+        ca, ct = clean_track_query(title, artist)
+        low_t = ct.lower()
+        if not ct or low_t == "unknown" or low_t.startswith("menunggu"):
+            with self._lock:
+                self._current_key = ("", "")
+                self._pending = None
+            return
+        key = (ca.lower(), low_t)
+        with self._lock:
+            self._current_key = key
+            if key in self._cache:
+                self._pending = None
+                return
+            self._pending = (key, ca, ct)
+        self._event.set()
+
+    def _fetch_json(self, url):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ARMusicGesturePlayer/1.0 (https://github.com)"})
+            with self._opener(req, timeout=self._timeout) as resp:
+                raw = resp.read()
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="ignore")
+            return json.loads(raw)
+        except Exception:
+            return None
+
+    def _fetch_lrclib(self, artist, title):
+        if artist and title:
+            q_get = urllib.parse.urlencode({"artist_name": artist, "track_name": title})
+            data = self._fetch_json(f"https://lrclib.net/api/get?{q_get}")
+            if isinstance(data, dict):
+                synced = data.get("syncedLyrics") or ""
+                parsed = parse_lrc_lines(synced)
+                if parsed:
+                    return parsed
+        query_str = f"{artist} {title}".strip() if artist else title
+        if query_str:
+            q_search = urllib.parse.urlencode({"q": query_str})
+            results = self._fetch_json(f"https://lrclib.net/api/search?{q_search}")
+            if isinstance(results, list):
+                for item in results[:5]:
+                    if not isinstance(item, dict):
+                        continue
+                    synced = item.get("syncedLyrics") or ""
+                    parsed = parse_lrc_lines(synced)
+                    if parsed:
+                        return parsed
+        return []
+
+    def _worker(self):
+        while self._running:
+            self._event.wait(timeout=0.5)
+            self._event.clear()
+            while self._running:
+                with self._lock:
+                    task = self._pending
+                    self._pending = None
+                if task is None:
+                    break
+                key, ca, ct = task
+                with self._lock:
+                    if key in self._cache:
+                        continue
+                lines = self._fetch_lrclib(ca, ct)
+                with self._lock:
+                    if len(self._cache) > 120:
+                        self._cache.clear()
+                    self._cache[key] = lines
+
+    def get_synced_lines(self, elapsed_sec, live_fallback=""):
+        with self._lock:
+            key = self._current_key
+            lines = self._cache.get(key)
+        if lines:
+            return lookup_synced_lyric_lines(lines, elapsed_sec)
+        fb = str(live_fallback or "").strip()
+        if fb:
+            return fb, ""
+        return "", ""
+
+def draw_lyrics_overlay(frame, active_line, next_line, line_fade=1.0, mode="player", accent_bgr=None, theme_name="MONOCHROME", alpha_scale=1.0):
+    """Render overlay lirik sinkron 1-2 baris di bawah progress bar tanpa menumpuk teks atau sampul."""
+    if mode not in ("player", "carousel") or alpha_scale <= 0.02:
+        return
+    act_raw = str(active_line or "").strip()
+    nxt_raw = str(next_line or "").strip()
+    is_minimal = (theme_name == "MINIMAL")
+    if is_minimal:
+        nxt_raw = ""
+    if not act_raw and not nxt_raw:
+        return
+
+    h, w = frame.shape[:2]
+    ui_scale = max(0.65, h / 720.0)
+    fade_e = ease_out_cubic(max(0.0, min(1.0, float(line_fade))))
+    act_sz = _sc(15 if mode == "player" else 16, ui_scale)
+    nxt_sz = _sc(11 if mode == "player" else 12, ui_scale)
+
+    act_s = truncate_text(act_raw, int(w * 0.78), size=act_sz, semibold=True) if act_raw else ""
+    nxt_s = truncate_text(nxt_raw, int(w * 0.68), size=nxt_sz, semibold=False) if nxt_raw else ""
+
+    if mode == "carousel":
+        y_act = h - _sc(68, ui_scale)
+        y_nxt = y_act + _sc(24, ui_scale)
+    else:
+        y_act = h - _sc(54, ui_scale)
+        y_nxt = y_act + _sc(21, ui_scale)
+
+    aw, ah = measure_text(act_s, size=act_sz, semibold=True) if act_s else (0, 0)
+    nw, nh = measure_text(nxt_s, size=nxt_sz, semibold=False) if nxt_s else (0, 0)
+    max_tw = max(aw, nw)
+    if max_tw <= 0:
+        return
+
+    pad_x = _sc(14, ui_scale)
+    pad_y = _sc(5, ui_scale)
+    bx1 = max(_sc(16, ui_scale), (w - max_tw) // 2 - pad_x)
+    bx2 = min(w - _sc(16, ui_scale), (w + max_tw) // 2 + pad_x)
+    by1 = (y_act if act_s else y_nxt) - pad_y
+    by2 = ((y_nxt + nh) if nxt_s else (y_act + ah)) + pad_y
+    scrim_alpha = (0.20 if is_minimal else 0.34) * float(alpha_scale)
+    _blend_rounded_rect(frame, bx1, by1, bx2, by2, (8, 9, 13), scrim_alpha, radius=max(4, _sc(6, ui_scale)))
+
+    if act_s:
+        if theme_name == "DYNAMIC ALBUM" and accent_bgr is not None:
+            ab, ag, ar = int(accent_bgr[0]), int(accent_bgr[1]), int(accent_bgr[2])
+            act_col = (
+                int(round(250 * 0.78 + ab * 0.22)),
+                int(round(250 * 0.78 + ag * 0.22)),
+                int(round(252 * 0.78 + ar * 0.22)),
+            )
+        else:
+            act_col = (248, 250, 254)
+        y_off = int(round((1.0 - fade_e) * 5.0 * ui_scale))
+        draw_text(
+            frame, act_s, w // 2, y_act + y_off, size=act_sz, color=act_col,
+            semibold=True, alpha=0.94 * fade_e * float(alpha_scale), align="center", shadow=False
+        )
+    if nxt_s:
+        draw_text(
+            frame, nxt_s, w // 2, y_nxt, size=nxt_sz, color=(210, 214, 222),
+            semibold=False, alpha=0.42 * float(alpha_scale), align="center", shadow=False
+        )
+
+def _build_help_overlay_surface(w, h, theme_name):
+    """Pre-render panel Help Overlay 2-kolom ke cache BGR agar toggle 'h' ringan (< 0.5ms @ 1080p)."""
+    ui_scale = max(0.65, h / 720.0)
+    pw = min(_sc(780, ui_scale), w - _sc(48, ui_scale))
+    ph = min(_sc(420, ui_scale), h - _sc(64, ui_scale))
+    px1 = max(0, (w - pw) // 2)
+    py1 = max(0, (h - ph) // 2)
+    radius = max(6, _sc(10, ui_scale))
+
+    panel = np.full((ph, pw, 3), (12, 13, 18), dtype=np.uint8)
+    pad_x = _sc(26, ui_scale)
+    pad_y = _sc(20, ui_scale)
+
+    title_sz = _sc(14, ui_scale)
+    sub_sz = max(9, _sc(10, ui_scale))
+    hdr_sz = max(9, _sc(10, ui_scale))
+    key_sz = max(10, _sc(11, ui_scale))
+    desc_sz = _sc(12, ui_scale)
+
+    draw_text(panel, "AR MUSIC GESTURE PLAYER  ·  CONTROLS", pad_x, pad_y, size=title_sz, color=(248, 250, 254), semibold=True)
+    draw_text(panel, f"THEME: {theme_name}", pw - pad_x, pad_y + _sc(3, ui_scale), size=sub_sz, color=(168, 174, 186), align="right", mono=True)
+
+    div_y = pad_y + _sc(32, ui_scale)
+    cv2.line(panel, (pad_x, div_y), (pw - pad_x, div_y), (46, 50, 60), 1, cv2.LINE_4)
+    mid_x = pw // 2
+    foot_y = ph - _sc(34, ui_scale)
+    cv2.line(panel, (mid_x, div_y + _sc(12, ui_scale)), (mid_x, foot_y - _sc(10, ui_scale)), (38, 42, 50), 1, cv2.LINE_4)
+
+    col_y0 = div_y + _sc(16, ui_scale)
+    draw_text(panel, "HAND GESTURES", pad_x, col_y0, size=hdr_sz, color=(155, 162, 176), mono=True)
+    draw_text(panel, "KEYBOARD SHORTCUTS", mid_x + _sc(22, ui_scale), col_y0, size=hdr_sz, color=(155, 162, 176), mono=True)
+
+    gestures = (
+        ("PEACE (2)", "Wall Grid / Back to Player"),
+        ("PINCH (WALL)", "Open 3D Carousel"),
+        ("POINT 1.0s", "Next / Prev Side Cover"),
+        ("3 FINGERS", "Play / Pause Track"),
+        ("PISTOL", "Skip Next / Prev (Player)"),
+        ("2 PALMS 1.0s", "Gesture Control ON / OFF"),
+    )
+    row_step_g = _sc(42, ui_scale)
+    for idx, (g_key, g_desc) in enumerate(gestures):
+        ry = col_y0 + _sc(26, ui_scale) + idx * row_step_g
+        draw_text(panel, g_key, pad_x, ry, size=key_sz, color=(242, 245, 250), mono=True)
+        draw_text(panel, g_desc, pad_x + _sc(118, ui_scale), ry - _sc(1, ui_scale), size=desc_sz, color=(190, 195, 205))
+
+    shortcuts = (
+        ("[H]", "Toggle Help Overlay"),
+        ("[L]", "Toggle Synced Lyrics"),
+        ("[T]", "Cycle Theme Preset"),
+        ("[F]", "Fullscreen 1080p"),
+        ("[R]", "Clean MP4 + Audio Rec"),
+        ("[C]", "Switch Camera"),
+        ("[A]", "Audio-Reactive ON / OFF"),
+        ("[G] / [ ]", "View / Carousel Prev-Next"),
+        ("[M] [P] [D]", "Gesture / Perf / Debug"),
+        ("[Q]", "Quit Application"),
+    )
+    row_step_k = _sc(28, ui_scale)
+    rx0 = mid_x + _sc(22, ui_scale)
+    for idx, (k_lbl, k_desc) in enumerate(shortcuts):
+        ry = col_y0 + _sc(24, ui_scale) + idx * row_step_k
+        draw_text(panel, k_lbl, rx0, ry, size=key_sz, color=(242, 245, 250), mono=True)
+        draw_text(panel, k_desc, rx0 + _sc(98, ui_scale), ry - _sc(1, ui_scale), size=desc_sz, color=(190, 195, 205))
+
+    cv2.line(panel, (pad_x, foot_y - _sc(8, ui_scale)), (pw - pad_x, foot_y - _sc(8, ui_scale)), (38, 42, 50), 1, cv2.LINE_4)
+    draw_text(panel, "[H] CLOSE", pw // 2, foot_y, size=sub_sz, color=(168, 174, 186), align="center", mono=True)
+    return (px1, py1, panel, radius)
+
+def draw_help_overlay(frame, theme_name="MONOCHROME", accent_bgr=None):
+    """Tampilkan panel Cheat Sheet 'h' dari surface cache ter-pre-render (~0.4ms @ 1080p)."""
+    h, w = frame.shape[:2]
+    ckey = (w, h, theme_name)
+    cached = _help_overlay_cache.get(ckey)
+    if cached is None:
+        if len(_help_overlay_cache) > 6:
+            _help_overlay_cache.clear()
+        cached = _build_help_overlay_surface(w, h, theme_name)
+        _help_overlay_cache[ckey] = cached
+
+    px1, py1, panel_bgr, r = cached
+    ph, pw = panel_bgr.shape[:2]
+    px2, py2 = min(w, px1 + pw), min(h, py1 + ph)
+    roi = frame[py1:py2, px1:px2]
+    if roi.shape[0] != ph or roi.shape[1] != pw:
+        return
+    r = max(0, min(int(r), pw // 2, ph // 2))
+    if r > 0:
+        orig_4 = np.stack((roi[0:r, 0:r], roi[0:r, pw - r:pw], roi[ph - r:ph, 0:r], roi[ph - r:ph, pw - r:pw]), axis=0).astype(np.float32)
+    cv2.addWeighted(panel_bgr, 0.88, roi, 0.12, 0, roi)
+    if r > 0:
+        blended_4 = np.stack((roi[0:r, 0:r], roi[0:r, pw - r:pw], roi[ph - r:ph, 0:r], roi[ph - r:ph, pw - r:pw]), axis=0).astype(np.float32)
+        fill_4, border_4 = _get_corner_stacks(r)
+        out_4 = orig_4 * (1.0 - fill_4) + blended_4 * fill_4 + border_4 * (255.0 * 0.14)
+        out_u8 = np.clip(out_4, 0, 255).astype(np.uint8)
+        roi[0:r, 0:r] = out_u8[0]
+        roi[0:r, pw - r:pw] = out_u8[1]
+        roi[ph - r:ph, 0:r] = out_u8[2]
+        roi[ph - r:ph, pw - r:pw] = out_u8[3]
+
+    top_col = (int(accent_bgr[0]), int(accent_bgr[1]), int(accent_bgr[2])) if (theme_name == "DYNAMIC ALBUM" and accent_bgr is not None) else (195, 200, 210)
+    cv2.line(roi, (r, 0), (max(r, pw - r - 1), 0), top_col, 1, cv2.LINE_4)
+
+def draw_startup_hint(frame, elapsed_since_start):
+    """Petunjuk tipis 'PRESS [H] FOR CONTROLS' selama 6 detik pertama lalu memudar hilang."""
+    if elapsed_since_start < 0.0 or elapsed_since_start >= 6.0:
+        return
+    if elapsed_since_start < 0.4:
+        alpha = 0.62 * (elapsed_since_start / 0.4)
+    elif elapsed_since_start > 4.5:
+        alpha = 0.62 * max(0.0, (6.0 - elapsed_since_start) / 1.5)
+    else:
+        alpha = 0.62
+    if alpha <= 0.02:
+        return
+    h, w = frame.shape[:2]
+    ui_scale = max(0.65, h / 720.0)
+    draw_text(
+        frame, "PRESS [H] FOR CONTROLS", w - _sc(20, ui_scale), h - _sc(24, ui_scale),
+        size=max(9, _sc(10, ui_scale)), color=(228, 232, 240), alpha=alpha, align="right", shadow=True, mono=True
+    )
 
 def update_hand_trail(trail, tip_pos, theme_name):
     """Perbarui riwayat posisi telunjuk; kosongkan saat tangan hilang atau tema MINIMAL."""
@@ -1554,7 +2136,7 @@ def draw_audio_spectrum(frame, x1, x2, base_y, bands, ui_scale, max_h_px=14, alp
     eff_a = max(0.0, min(1.0, float(alpha)))
     cv2.addWeighted(sub, eff_a, frame[y_top:y_bot, rx1:rx2], 1.0 - eff_a, 0, frame[y_top:y_bot, rx1:rx2])
 
-def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None, accent_bgr=None, theme_name="MONOCHROME"):
+def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None, accent_bgr=None, theme_name="MONOCHROME", bottom_lift_px=0, parallax=(0.0, 0.0)):
     """Now Playing card ramping native High-DPI dengan perbedaan jelas MONOCHROME / DYNAMIC ALBUM / MINIMAL."""
     h, w = frame.shape[:2]
     e = ease_out_cubic(ui_anim["card_anim"])
@@ -1564,8 +2146,13 @@ def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None, accent_bgr=None
     ui_scale = max(0.65, h / 720.0)
     card_w = min(_sc(460, ui_scale), w - _sc(36, ui_scale))
     card_h = _sc(98, ui_scale)
-    x1 = (w - card_w) // 2 + int(round(ui_anim["card_pulse_x"] * ui_scale))
-    y1 = h - card_h - _sc(26, ui_scale) + int(round((1.0 - e) * 36 * ui_scale)) + int(round(ui_anim["card_pulse_y"] * ui_scale))
+    px_n, py_n = parallax if parallax is not None else (0.0, 0.0)
+    shift_x = -float(px_n) * 14.0 * ui_scale
+    shift_y = -float(py_n) * 9.0 * ui_scale
+    x1 = (w - card_w) // 2 + int(round(ui_anim["card_pulse_x"] * ui_scale + shift_x))
+    y1 = h - card_h - _sc(26, ui_scale) - int(round(bottom_lift_px)) + int(round((1.0 - e) * 36 * ui_scale + ui_anim["card_pulse_y"] * ui_scale + shift_y))
+    x1 = max(_sc(8, ui_scale), min(w - card_w - _sc(8, ui_scale), x1))
+    y1 = max(_sc(8, ui_scale), min(h - card_h - _sc(8, ui_scale), y1))
     x2, y2 = x1 + card_w, y1 + card_h
 
     is_playing = bool(info.get("is_playing", False))
@@ -1576,7 +2163,9 @@ def draw_ar_card(frame, info, audio_level=0.0, audio_bands=None, accent_bgr=None
 
     if is_dynamic:
         glow_i = (0.30 + 0.12 * max(0.0, min(1.0, float(audio_level)))) * e
-        draw_ambient_glow(frame, x1 + card_w // 2, y1 + card_h // 2, int(card_w * 0.58), int(card_h * 1.35), bar_accent, glow_i)
+        glow_cx = x1 + card_w // 2 - int(round(shift_x * 0.65))
+        glow_cy = y1 + card_h // 2 - int(round(shift_y * 0.65))
+        draw_ambient_glow(frame, glow_cx, glow_cy, int(card_w * 0.58), int(card_h * 1.35), bar_accent, glow_i)
 
     draw_glass_panel(
         frame, x1, y1, x2, y2, radius=_sc(12, ui_scale), tint=(14, 15, 19), opacity=0.64,
@@ -1681,7 +2270,7 @@ def compute_grid_slot_center(idx, total, cols, margin_x, margin_top, cell_w, cel
     cy = int(round(margin_top + (r + 0.5) * cell_h))
     return cx, cy
 
-def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False, accent_bgr=None, theme_name="MONOCHROME"):
+def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False, accent_bgr=None, theme_name="MONOCHROME", parallax=(0.0, 0.0)):
     """Stage 1 — Spatial Magnetic / Fisheye Album Wall (hingga 35 kartu) dengan Pinch Drift Lock."""
     is_dynamic = (theme_name == "DYNAMIC ALBUM")
     is_minimal = (theme_name == "MINIMAL")
@@ -1760,6 +2349,9 @@ def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False, a
     card_radius = max(3, _sc(4, ui_scale))
     draw_order = sorted(slots, key=lambda s: scales[s[0]])
     focused_rect = None
+    px_n, py_n = parallax if parallax is not None else (0.0, 0.0)
+    par_sx = -float(px_n) * 14.0 * ui_scale
+    par_sy = -float(py_n) * 9.0 * ui_scale
 
     for i, item, cx, cy in draw_order:
         sc_val = scales[i]
@@ -1770,7 +2362,10 @@ def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False, a
         raw_size = int(round(base_size * sc_val * pop_factor * (0.85 + 0.15 * e)))
         # Kuantisasi 4px bucket untuk menjaga cache tetap kecil & FPS 1080p tinggi
         draw_size = max(16, (raw_size + 2) & ~3)
-        dx1, dy1 = clamp_wall_card_rect(cx, cy, draw_size, w, h, ui_scale)
+        layer_mul = 1.0 if i == hovered_idx else 0.65
+        draw_cx = cx + int(round(par_sx * layer_mul))
+        draw_cy = cy + int(round(par_sy * layer_mul))
+        dx1, dy1 = clamp_wall_card_rect(draw_cx, draw_cy, draw_size, w, h, ui_scale)
 
         if dx1 + draw_size <= 0 or dy1 + draw_size <= 0 or dx1 >= w or dy1 >= h:
             continue
@@ -1839,8 +2434,8 @@ def draw_ar_grid(frame, items, cursor_pos, locked_idx=None, dim_applied=False, a
 
     return hovered_idx
 
-def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=False, audio_level=0.0, audio_bands=None, accent_bgr=None, theme_name="MONOCHROME"):
-    """Stage 2 — 3-Card Cover Flow Carousel editorial native High-DPI dengan tema visual kontras."""
+def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=False, audio_level=0.0, audio_bands=None, accent_bgr=None, theme_name="MONOCHROME", parallax=(0.0, 0.0)):
+    """Stage 2 — 3-Card Cover Flow Carousel editorial native High-DPI dengan 3D perspektif & hand parallax."""
     h, w = frame.shape[:2]
     e = ease_out_cubic(ui_anim["carousel_anim"])
     if e <= 0.02:
@@ -1851,6 +2446,9 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
     is_dynamic = (theme_name == "DYNAMIC ALBUM")
     is_minimal = (theme_name == "MINIMAL")
     bar_accent = accent_bgr if (is_dynamic and accent_bgr is not None) else (255, 255, 255)
+    px_n, py_n = parallax if parallax is not None else (0.0, 0.0)
+    par_sx = -float(px_n) * 14.0 * ui_scale
+    par_sy = -float(py_n) * 9.0 * ui_scale
     if not dim_applied:
         cv2.convertScaleAbs(frame, dst=frame, alpha=1.0 - 0.40 * e, beta=0)
 
@@ -1916,9 +2514,12 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
         raw_sz = int(round(center_size * size_ratio * (0.90 + 0.10 * e)))
         draw_size = max(24, (raw_sz + 2) & ~3)
 
-        cx = int(round(w * 0.5 + offset * slot_step))
+        is_side_card = abs(offset) > 0.08
+        par_mul = 0.65 if is_side_card else 1.0
+        cx = int(round(w * 0.5 + offset * slot_step + par_sx * par_mul))
+        cy_card = cy_center + int(round(par_sy * par_mul))
         dx1 = cx - draw_size // 2
-        dy1 = cy_center - draw_size // 2
+        dy1 = cy_card - draw_size // 2
         if dx1 + draw_size <= 0 or dx1 >= w:
             continue
 
@@ -1931,7 +2532,7 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
             continue
 
         center_focus = max(0.0, 1.0 - dist)
-        if center_focus > 0.15 or side_hov > 0.2:
+        if not is_side_card and (center_focus > 0.15 or side_hov > 0.2):
             sh_str = max(0.36 * center_focus, 0.26 * side_hov) * e
             _draw_soft_shadow(
                 frame, dx1, dy1, dx1 + draw_size, dy1 + draw_size,
@@ -1943,7 +2544,9 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
         is_center_card = center_focus > 0.5
         if is_dynamic and is_center_card:
             glow_i = (0.38 + 0.10 * max(0.0, min(1.0, float(audio_level)))) * e
-            draw_ambient_glow(frame, cx, cy_center, int(draw_size * 1.05), int(draw_size * 0.96), bar_accent, glow_i)
+            cx_glow = int(round(w * 0.5 + offset * slot_step + par_sx * 0.35))
+            cy_glow = cy_center + int(round(par_sy * 0.35))
+            draw_ambient_glow(frame, cx_glow, cy_glow, int(draw_size * 1.05), int(draw_size * 0.96), bar_accent, glow_i)
         use_np_source = is_center_card and center_synced
         url = (np_url or item.get("cover", "")) if use_np_source else item.get("cover", "")
         src = cover_cache.get(url) if url else None
@@ -1965,13 +2568,21 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
             else:
                 c_b_alpha = max(0.32 * center_focus, 0.22 * side_hov)
                 c_b_col = (255, 255, 255)
-            paste_image_safe(
-                frame, src, dx1, dy1, draw_size, radius=radius if center_focus > 0.25 else 0,
-                alpha=card_a, cache_url=url or None, brightness=card_dim,
-                border_alpha=c_b_alpha, border_color=c_b_col
-            )
-            if is_dynamic and is_center_card:
-                cv2.rectangle(frame, (dx1, dy1), (dx1 + draw_size - 1, dy1 + draw_size - 1), bar_accent, 1, cv2.LINE_AA)
+            if is_side_card:
+                angle_3d = max(-36.0, min(36.0, offset * 34.0))
+                paste_warped_cover_3d(
+                    frame, src, dx1, dy1, draw_size, angle_3d,
+                    alpha=card_a, cache_url=url or None, brightness=card_dim,
+                    border_alpha=c_b_alpha, border_color=c_b_col
+                )
+            else:
+                paste_image_safe(
+                    frame, src, dx1, dy1, draw_size, radius=radius if center_focus > 0.25 else 0,
+                    alpha=card_a, cache_url=url or None, brightness=card_dim,
+                    border_alpha=c_b_alpha, border_color=c_b_col
+                )
+                if is_dynamic and is_center_card:
+                    cv2.rectangle(frame, (dx1, dy1), (dx1 + draw_size - 1, dy1 + draw_size - 1), bar_accent, 1, cv2.LINE_AA)
         else:
             _blend_rect(frame, dx1, dy1, dx1 + draw_size, dy1 + draw_size, (34, 36, 42), 0.72 * card_a)
 
@@ -2044,11 +2655,12 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
     cap_sz = _sc(16, ui_scale)
     caption = truncate_text(caption, int(w * 0.72), size=cap_sz, italic=True)
 
-    meta_y = cy_center + center_size // 2 + _sc(22, ui_scale)
-    draw_text(frame, caption, w // 2, meta_y, size=cap_sz, color=(248, 250, 252), alpha=e, align="center", shadow=True, italic=True)
+    meta_cx = w // 2 + int(round(par_sx))
+    meta_y = cy_center + int(round(par_sy)) + center_size // 2 + _sc(22, ui_scale)
+    draw_text(frame, caption, meta_cx, meta_y, size=cap_sz, color=(248, 250, 252), alpha=e, align="center", shadow=True, italic=True)
 
     bar_w = center_size
-    bar_x1 = (w - bar_w) // 2
+    bar_x1 = meta_cx - bar_w // 2
     bar_x2 = bar_x1 + bar_w
     bar_y = meta_y + _sc(34, ui_scale)
     bar_h = max(2, _sc(2, ui_scale))
@@ -2067,10 +2679,10 @@ def draw_ar_carousel(frame, items, info, active_idx, now_ts=None, dim_applied=Fa
     draw_text(frame, dur_lbl, bar_x2, time_y, size=t_sz, color=(196, 200, 208), alpha=0.88 * e, align="right", shadow=True, mono=True)
     if sync_note:
         note_sz = max(9, _sc(10, ui_scale))
-        draw_text(frame, sync_note, w // 2, time_y, size=note_sz, color=(178, 184, 196), alpha=0.78 * e, align="center", shadow=True, mono=True)
+        draw_text(frame, sync_note, meta_cx, time_y, size=note_sz, color=(178, 184, 196), alpha=0.78 * e, align="center", shadow=True, mono=True)
         if playing_note:
             p_note = truncate_text(playing_note, int(w * 0.52), size=note_sz, italic=False)
-            draw_text(frame, p_note, w // 2, time_y + _sc(15, ui_scale), size=note_sz, color=(166, 172, 184), alpha=0.72 * e, align="center", shadow=True, mono=True)
+            draw_text(frame, p_note, meta_cx, time_y + _sc(15, ui_scale), size=note_sz, color=(166, 172, 184), alpha=0.72 * e, align="center", shadow=True, mono=True)
 
 def draw_hud(frame, is_connected, is_gesture_on, accent_bgr=None, theme_name="MONOCHROME"):
     """HUD pojok kiri atas native High-DPI menyesuaikan tema aktif (aksen / putih / fokus redup)."""
@@ -3262,6 +3874,11 @@ gesture_enabled = True
 show_debug_skeleton = False
 show_perf_hud = False
 audio_reactive_enabled = True
+lyrics_enabled = True
+show_help_overlay = False
+app_start_time = None
+parallax_x = 0.0
+parallax_y = 0.0
 theme_index = 0
 current_theme = THEME_PRESETS[theme_index]
 hand_trail = deque(maxlen=MAX_TRAIL_POINTS)
@@ -3282,17 +3899,34 @@ cursor_x, cursor_y = None, None
 status_text = ""
 status_timer = 0
 
-cli_args = parse_args()
-cam = ThreadedCamera(cli_args.cam, TARGET_W, TARGET_H, 60).start()
-tracker = AsyncHandTracker(detector, det_h=270).start()
-audio_analyzer = AudioReactiveAnalyzer(num_bands=AUDIO_NUM_BANDS).start()
-recorder = AsyncVideoRecorder(max_queue=120)
-
-cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-cv2.resizeWindow(WINDOW_NAME, TARGET_W, TARGET_H)
-print(f"AR Music Gesture Player (60 FPS | Cam #{cli_args.cam}). Peace = Wall/Player | Cubit = Carousel | Tunjuk 1s = Next/Prev | 3 Jari = Play/Pause | 2 Telapak/'m' = ON/OFF | 'c'/'t'/'g'/'['/']'/'f'/'d'/'p'/'a'/'r'/'q'.")
+cam = None
+tracker = None
+audio_analyzer = None
+lyrics_manager = None
+recorder = None
 
 try:
+    user_config = load_user_config()
+    if user_config["theme"] in THEME_PRESETS:
+        theme_index = THEME_PRESETS.index(user_config["theme"])
+        current_theme = THEME_PRESETS[theme_index]
+    audio_reactive_enabled = bool(user_config["audio_reactive_enabled"])
+    lyrics_enabled = bool(user_config["lyrics_enabled"])
+    show_debug_skeleton = bool(user_config["show_wireframe"])
+    show_perf_hud = bool(user_config["show_perf_hud"])
+
+    cli_args = parse_args()
+    active_cam_index = resolve_startup_cam_index(cli_args, user_config)
+    cam = ThreadedCamera(active_cam_index, TARGET_W, TARGET_H, 60).start()
+    tracker = AsyncHandTracker(detector, det_h=270).start()
+    audio_analyzer = AudioReactiveAnalyzer(num_bands=AUDIO_NUM_BANDS).start()
+    lyrics_manager = AsyncLyricsManager().start()
+    recorder = AsyncVideoRecorder(max_queue=120)
+
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, TARGET_W, TARGET_H)
+    print(f"AR Music Gesture Player (60 FPS | Cam #{active_cam_index} | Theme {current_theme}). Peace = Wall/Player | Cubit = Carousel | Tunjuk 1s = Next/Prev | 3 Jari = Play/Pause | 2 Telapak/'m' = ON/OFF | 'h'/'l'/'c'/'t'/'g'/'['/']'/'f'/'d'/'p'/'a'/'r'/'q'.")
+
     while cam.is_open():
         loop_t = time.perf_counter()
         loop_dt = 0.0167 if prev_loop_t is None else max(0.001, min(0.05, loop_t - prev_loop_t))
@@ -3319,6 +3953,8 @@ try:
             last_det_seq = det_seq
 
         now = time.time()
+        if app_start_time is None:
+            app_start_time = now
         rec_evt = recorder.poll_status()
         if rec_evt is not None:
             rec_tag, rec_saved = rec_evt
@@ -3328,6 +3964,8 @@ try:
         # Auto-sinkronkan carousel_index ketika now_playing berubah dari browser (di luar manual lock)
         if now_playing_seq != last_seen_np_seq:
             last_seen_np_seq = now_playing_seq
+            if lyrics_manager is not None:
+                lyrics_manager.request_track(now_playing.get("artist", ""), now_playing.get("title", ""))
             if now >= carousel_manual_lock_until and point_hold_start is None and grid_items:
                 matched_idx = find_matching_grid_index(now_playing, grid_items)
                 if matched_idx != -1:
@@ -3657,6 +4295,30 @@ try:
             a_level, a_bands = 0.0, None
 
         ui_scale_cur = max(0.65, h / 720.0)
+        p_nx, p_ny = (hands[0][9].x, hands[0][9].y) if (hands and gesture_enabled and not two_palms_still) else (None, None)
+        parallax_x, parallax_y = update_hand_parallax(parallax_x, parallax_y, p_nx, p_ny, loop_dt, current_theme)
+        par_tuple = (parallax_x, parallax_y)
+
+        lyric_active, lyric_next = "", ""
+        if lyrics_enabled and view_mode in ("player", "carousel") and lyrics_manager is not None:
+            can_show_lyrics = True
+            if view_mode == "carousel" and grid_items:
+                cur_c_item = grid_items[carousel_index % len(grid_items)]
+                can_show_lyrics = item_matches_now_playing(cur_c_item, now_playing)
+            if can_show_lyrics:
+                lyric_active, lyric_next = lyrics_manager.get_synced_lines(
+                    ui_anim["display_current_sec"], live_fallback=now_playing.get("live_lyric", "")
+                )
+
+        if lyric_active != ui_anim.get("last_lyric_line", ""):
+            ui_anim["last_lyric_line"] = lyric_active
+            ui_anim["lyric_fade"] = 0.0 if lyric_active else 1.0
+        elif ui_anim.get("lyric_fade", 1.0) < 1.0:
+            ui_anim["lyric_fade"] = min(1.0, ui_anim["lyric_fade"] + loop_dt / 0.20)
+
+        want_player_lift = 1.0 if (view_mode == "player" and lyrics_enabled and bool(lyric_active or lyric_next)) else 0.0
+        ui_anim["player_lyrics_lift"] = exp_smooth(ui_anim.get("player_lyrics_lift", 0.0), want_player_lift, 12.0, loop_dt)
+
         tip_for_trail = (
             smoothed_landmarks[8]
             if (gesture_enabled and not two_palms_still and smoothed_landmarks is not None and len(smoothed_landmarks) > 8)
@@ -3672,17 +4334,36 @@ try:
         draw_beat_particles(frame, beat_particles, ui_scale_cur, accent_bgr=active_accent, theme_name=current_theme)
 
         if ui_anim["card_anim"] > 0.02:
-            draw_ar_card(frame, now_playing, audio_level=a_level, audio_bands=a_bands, accent_bgr=active_accent, theme_name=current_theme)
+            lift_px = int(round(ui_anim["player_lyrics_lift"] * _sc(48, ui_scale_cur)))
+            draw_ar_card(
+                frame, now_playing, audio_level=a_level, audio_bands=a_bands,
+                accent_bgr=active_accent, theme_name=current_theme,
+                bottom_lift_px=lift_px, parallax=par_tuple,
+            )
 
         hovered_idx = -1
         if ui_anim["grid_anim"] > 0.02:
             wall_ptr = cursor_pos if view_mode == "wall" else None
-            hovered_idx = draw_ar_grid(frame, grid_items, wall_ptr, locked_idx=locked_wall_idx, dim_applied=True, accent_bgr=active_accent, theme_name=current_theme)
+            hovered_idx = draw_ar_grid(
+                frame, grid_items, wall_ptr, locked_idx=locked_wall_idx, dim_applied=True,
+                accent_bgr=active_accent, theme_name=current_theme, parallax=par_tuple,
+            )
             if view_mode == "wall" and locked_wall_idx is None:
                 last_wall_hovered_idx = hovered_idx
 
         if ui_anim["carousel_anim"] > 0.02:
-            draw_ar_carousel(frame, grid_items, now_playing, carousel_index, now_ts=now, dim_applied=True, audio_level=a_level, audio_bands=a_bands, accent_bgr=active_accent, theme_name=current_theme)
+            draw_ar_carousel(
+                frame, grid_items, now_playing, carousel_index, now_ts=now, dim_applied=True,
+                audio_level=a_level, audio_bands=a_bands, accent_bgr=active_accent,
+                theme_name=current_theme, parallax=par_tuple,
+            )
+
+        if lyrics_enabled and view_mode in ("player", "carousel") and (lyric_active or lyric_next):
+            lyr_alpha = ease_out_cubic(ui_anim["card_anim"] if view_mode == "player" else ui_anim["carousel_anim"])
+            draw_lyrics_overlay(
+                frame, lyric_active, lyric_next, line_fade=ui_anim.get("lyric_fade", 1.0),
+                mode=view_mode, accent_bgr=active_accent, theme_name=current_theme, alpha_scale=lyr_alpha,
+            )
 
         if gesture_enabled and not two_palms_still:
             draw_hand_trail(frame, hand_trail, ui_scale_cur, accent_bgr=active_accent, theme_name=current_theme)
@@ -3716,7 +4397,7 @@ try:
             hold_ratio = min(1.0, max(0.0, (now - palm_hold_start) / PALM_HOLD_DURATION))
             draw_hold_ring(frame, two_palm_pxs, hold_ratio, gesture_enabled)
 
-        # HUD Minimalis + Toast -> kirim frame bersih ke MP4 recorder SEBELUM overlay Perf HUD & REC badge
+        # HUD Minimalis + Toast -> kirim frame bersih ke MP4 recorder SEBELUM overlay Perf HUD, REC badge, & Help
         draw_hud(frame, bool(connected_clients), gesture_enabled, accent_bgr=active_accent, theme_name=current_theme)
         draw_toast(frame, status_text, now - status_timer)
         if recorder.is_recording():
@@ -3725,11 +4406,29 @@ try:
             draw_perf_hud(frame, ui_fps, cam_fps, mp_ms)
         if recorder.is_recording():
             draw_rec_badge(frame, recorder.elapsed_sec(), below_perf_hud=show_perf_hud)
+        if show_help_overlay:
+            draw_help_overlay(frame, theme_name=current_theme, accent_bgr=active_accent)
+        else:
+            draw_startup_hint(frame, now - app_start_time)
 
         cv2.imshow(WINDOW_NAME, frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord('q'):
             break
+        elif key == ord('h'):
+            show_help_overlay = not show_help_overlay
+        elif key == ord('l'):
+            lyrics_enabled = not lyrics_enabled
+            status_text = "LYRICS: ON" if lyrics_enabled else "LYRICS: OFF"
+            status_timer = now
+            save_user_config({
+                "theme": current_theme,
+                "cam_index": getattr(cam, "_cam_index", 0),
+                "audio_reactive_enabled": audio_reactive_enabled,
+                "lyrics_enabled": lyrics_enabled,
+                "show_wireframe": show_debug_skeleton,
+                "show_perf_hud": show_perf_hud,
+            })
         elif key == ord('f'):
             is_fullscreen = not is_fullscreen
             cv2.setWindowProperty(
@@ -3741,14 +4440,38 @@ try:
             show_debug_skeleton = not show_debug_skeleton
             status_text = "DEBUG: ON" if show_debug_skeleton else "DEBUG: OFF"
             status_timer = now
+            save_user_config({
+                "theme": current_theme,
+                "cam_index": getattr(cam, "_cam_index", 0),
+                "audio_reactive_enabled": audio_reactive_enabled,
+                "lyrics_enabled": lyrics_enabled,
+                "show_wireframe": show_debug_skeleton,
+                "show_perf_hud": show_perf_hud,
+            })
         elif key == ord('p'):
             show_perf_hud = not show_perf_hud
             status_text = "PERF HUD: ON" if show_perf_hud else "PERF HUD: OFF"
             status_timer = now
+            save_user_config({
+                "theme": current_theme,
+                "cam_index": getattr(cam, "_cam_index", 0),
+                "audio_reactive_enabled": audio_reactive_enabled,
+                "lyrics_enabled": lyrics_enabled,
+                "show_wireframe": show_debug_skeleton,
+                "show_perf_hud": show_perf_hud,
+            })
         elif key == ord('a'):
             audio_reactive_enabled = not audio_reactive_enabled
             status_text = "AUDIO REACTIVE: ON" if audio_reactive_enabled else "AUDIO REACTIVE: OFF"
             status_timer = now
+            save_user_config({
+                "theme": current_theme,
+                "cam_index": getattr(cam, "_cam_index", 0),
+                "audio_reactive_enabled": audio_reactive_enabled,
+                "lyrics_enabled": lyrics_enabled,
+                "show_wireframe": show_debug_skeleton,
+                "show_perf_hud": show_perf_hud,
+            })
         elif key == ord('r'):
             if not recorder.is_recording():
                 if recorder.is_muxing():
@@ -3776,6 +4499,14 @@ try:
                 beat_particles.clear()
             status_text = f"THEME: {current_theme}"
             status_timer = now
+            save_user_config({
+                "theme": current_theme,
+                "cam_index": getattr(cam, "_cam_index", 0),
+                "audio_reactive_enabled": audio_reactive_enabled,
+                "lyrics_enabled": lyrics_enabled,
+                "show_wireframe": show_debug_skeleton,
+                "show_perf_hud": show_perf_hud,
+            })
         elif key == ord('c'):
             if recorder.is_recording():
                 status_text = "STOP REC TO SWITCH CAM"
@@ -3786,6 +4517,14 @@ try:
                     smoothed_landmarks = None
                     cursor_x, cursor_y = None, None
                     status_text = f"CAMERA: #{new_idx} ({new_res[0]}x{new_res[1]})"
+                    save_user_config({
+                        "theme": current_theme,
+                        "cam_index": int(new_idx),
+                        "audio_reactive_enabled": audio_reactive_enabled,
+                        "lyrics_enabled": lyrics_enabled,
+                        "show_wireframe": show_debug_skeleton,
+                        "show_perf_hud": show_perf_hud,
+                    })
                 else:
                     status_text = "ONLY 1 CAMERA FOUND"
             status_timer = now
@@ -3826,7 +4565,7 @@ try:
             begin_track_switch(now)
             status_text = "<< PREV"
             status_timer = now
-        elif key in (ord(']'), ord('l')) and view_mode == "carousel":
+        elif key == ord(']') and view_mode == "carousel":
             n_items = len(grid_items)
             carousel_index = (carousel_index + 1) % n_items if n_items > 0 else carousel_index + 1
             if n_items > 0:
@@ -3873,9 +4612,23 @@ try:
             pass
         pace_frame(loop_t, TARGET_UI_FPS)
 finally:
-    recorder.stop(wait_mux=True)
-    recorder.wait_mux(timeout=10.0)
-    audio_analyzer.stop()
-    tracker.stop()
-    cam.stop()
+    save_user_config({
+        "theme": current_theme,
+        "cam_index": getattr(cam, "_cam_index", 0) if cam is not None else 0,
+        "audio_reactive_enabled": audio_reactive_enabled,
+        "lyrics_enabled": lyrics_enabled,
+        "show_wireframe": show_debug_skeleton,
+        "show_perf_hud": show_perf_hud,
+    })
+    if recorder is not None:
+        recorder.stop(wait_mux=True)
+        recorder.wait_mux(timeout=10.0)
+    if lyrics_manager is not None:
+        lyrics_manager.stop()
+    if audio_analyzer is not None:
+        audio_analyzer.stop()
+    if tracker is not None:
+        tracker.stop()
+    if cam is not None:
+        cam.stop()
     cv2.destroyAllWindows()

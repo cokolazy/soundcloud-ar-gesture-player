@@ -1,5 +1,6 @@
 import argparse
 import ast
+import json
 import math
 import os
 import queue
@@ -12,6 +13,8 @@ import tempfile
 import threading
 import time
 import types
+import urllib.parse
+import urllib.request
 import wave
 from collections import deque
 from datetime import datetime
@@ -159,6 +162,7 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
     class FakeCam:
         def __init__(self):
             self.switch_calls = 0
+            self._cam_index = 0
         def is_open(self):
             if idx[0] > 0:
                 states.append((ns["gesture_enabled"], ns["grid_open"], ns["was_palm_toggle"], ns["status_text"], ns["view_mode"], ns["carousel_index"]))
@@ -167,6 +171,8 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
             return (types.SimpleNamespace(shape=(720, 1280, 3)), idx[0] + 1, 60.0)
         def switch_next_camera(self, max_index=4):
             self.switch_calls += 1
+            if cam_sw_res[0]:
+                self._cam_index = cam_sw_res[1]
             return cam_sw_res
 
     fake_cam = FakeCam()
@@ -215,6 +221,9 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "current_accent_bgr": [235.0, 235.0, 235.0],
         "target_accent_bgr": (235, 235, 235),
         "_last_accent_url": "",
+        "last_lyric_line": "",
+        "lyric_fade": 1.0,
+        "player_lyrics_lift": 0.0,
         "gesture_hint": {
             "mode": None, "view_mode": start_mode, "pinch_dist": 1.0,
             "pistol_dir": None, "two_finger_pistol": False,
@@ -281,6 +290,15 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
             return self._path
 
     fake_rec = FakeRecorder()
+    saved_configs = []
+
+    class FakeLyricsManager:
+        def __init__(self):
+            self.requested = []
+        def request_track(self, artist, title):
+            self.requested.append((artist, title))
+        def get_synced_lines(self, elapsed_sec, live_fallback=""):
+            return ("Sample Active Lyric", "Sample Next Lyric") if ns["now_playing"].get("_test_lyrics") else (str(live_fallback or ""), "")
 
     ns = {
         "WINDOW_NAME": "AR Music Gesture Player",
@@ -290,6 +308,7 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "os": os, "datetime": datetime,
         "math": math, "re": re, "cam": fake_cam, "tracker": FakeTracker(),
         "audio_analyzer": FakeAudioAnalyzer(),
+        "lyrics_manager": FakeLyricsManager(),
         "recorder": fake_rec,
         "pace_frame": lambda *a, **k: None,
         "reset_canvas_cache": lambda: None,
@@ -300,10 +319,13 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "draw_hand_trail": lambda *a, **k: None,
         "update_beat_particles": lambda *a, **k: 0.0,
         "draw_beat_particles": lambda *a, **k: None,
+        "update_hand_parallax": lambda px, py, nx, ny, dt, t="MONOCHROME": (px, py),
+        "save_user_config": lambda cfg, path=None: saved_configs.append(dict(cfg)) or True,
         "time": types.SimpleNamespace(time=lambda: steps[idx[0]][0], perf_counter=lambda: steps[idx[0]][0]),
         "cv2": FakeCV2(),
         "mp": types.SimpleNamespace(Image=lambda **k: None, ImageFormat=types.SimpleNamespace(SRGB=0)),
         "HAND_CONNECTIONS": [(0, 1)],
+        "exp_smooth": lambda cur, tgt, spd, dt: cur + (tgt - cur) * (1.0 - math.exp(-spd * dt)),
         "ease_out_cubic": lambda x: 1.0 - (1.0 - max(0.0, min(1.0, x))) ** 3,
         "get_canvas_size": lambda is_fs: (1920, 1080) if is_fs else (1280, 720),
         "prepare_canvas_frame": lambda raw_f, fid, cw, ch, dim_alpha=1.0, **k: types.SimpleNamespace(shape=(ch, cw, 3)),
@@ -321,7 +343,8 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "was_peace": False, "peace_on_frames": 0, "peace_off_frames": 0,
         "was_pistol": False, "pistol_dir": None, "pistol_on_frames": 0, "pistol_off_frames": 0,
         "gesture_enabled": True, "show_debug_skeleton": debug_skeleton, "show_perf_hud": False,
-        "audio_reactive_enabled": True,
+        "audio_reactive_enabled": True, "lyrics_enabled": True, "show_help_overlay": False,
+        "app_start_time": None, "parallax_x": 0.0, "parallax_y": 0.0,
         "theme_index": 0, "current_theme": "MONOCHROME",
         "hand_trail": deque(maxlen=14), "beat_particles": [[100.0, 100.0, 0.0, -20.0, 0.5, 0.8, 1]],
         "prev_audio_level": 0.0,
@@ -336,7 +359,7 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
             "title": "Old Track", "artist": "Art", "cover_url": "https://ex.com/old.jpg",
             "progress": 0.65, "current_sec": 90.0, "duration_sec": 138.0,
             "current_str": "1:30", "duration_str": "2:18",
-            "last_progress_sync_time": 0.0, "is_playing": True,
+            "last_progress_sync_time": 0.0, "is_playing": True, "live_lyric": "",
         },
         "connected_clients": set(),
         "smoothed_landmarks": None, "landmark_speeds": [0.0] * 21, "tracker_session_id": 3910,
@@ -351,11 +374,15 @@ def run_sequence(steps, init_grid=False, init_mode=None, debug_skeleton=False, g
         "draw_hand_visual": lambda *a, **k: None,
         "draw_hold_ring": fake_hold_ring,
         "draw_hud": lambda *a, **k: draw_events.append("hud"),
+        "draw_lyrics_overlay": lambda *a, **k: draw_events.append("lyrics"),
         "draw_perf_hud": lambda *a, **k: draw_events.append("perf_hud"),
         "draw_rec_badge": lambda *a, **k: draw_events.append("rec_badge"),
+        "draw_help_overlay": lambda *a, **k: draw_events.append("help_overlay"),
+        "draw_startup_hint": lambda *a, **k: draw_events.append("startup_hint"),
         "draw_toast": lambda *a, **k: draw_events.append("toast"),
         "send_command": lambda act, extra=None: commands.append((idx[0], act, extra)),
         "_test_draw_events": draw_events,
+        "_test_saved_configs": saved_configs,
     }
     for fn in func_nodes:
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "<test>", "exec"), ns)
@@ -763,6 +790,29 @@ assert len(t2_ns["hand_trail"]) == 0 and len(t2_ns["beat_particles"]) == 0
 t3_ns, _, _, _, _, _ = run_sequence([(71.8, None, ord("t")), (71.82, None, ord("t")), (71.84, None, ord("t"))])
 assert t3_ns["current_theme"] == "MONOCHROME" and t3_ns["status_text"] == "THEME: MONOCHROME"
 
+# Shortcut 'h' Help Overlay & 'l' Synced Lyrics (tidak boleh skip carousel) + config auto-save
+hl_ns, hl_states, hl_cmds, _, _, _ = run_sequence(
+    [
+        (71.90, None, ord("h")),
+        (71.92, None, ord("r")),
+        (71.94, None, ord("l")),
+        (71.96, None, ord("r")),
+        (71.98, None, ord("h")),
+        (72.00, None, ord("l")),
+    ],
+    init_mode="carousel",
+)
+assert hl_ns["show_help_overlay"] is False
+assert hl_ns["lyrics_enabled"] is True
+assert hl_cmds == [], f"Shortcut 'l' must NOT skip tracks in carousel: {hl_cmds}"
+assert all(s[5] == 0 for s in hl_states), "Shortcut 'l' unexpectedly changed carousel_index"
+ev_hl = hl_ns["_test_draw_events"]
+sub_hl = ev_hl.index("submit")
+assert sub_hl < ev_hl.index("help_overlay", sub_hl), f"Help overlay must render AFTER recorder.submit(): {ev_hl}"
+assert len(hl_ns["_test_saved_configs"]) >= 2, "Toggling 'l' did not trigger save_user_config"
+assert hl_ns["_test_saved_configs"][0]["lyrics_enabled"] is False
+assert hl_ns["_test_saved_configs"][1]["lyrics_enabled"] is True
+
 trk_steps = [
     (72.0, make_hand("palm", palm_x=0.4), 255),
     (72.1, make_hand("palm", palm_x=0.5), 255),
@@ -786,9 +836,10 @@ assert pts_rst is None and all(s == 0.0 for s in spd_rst)
 
 ui_ns = {
     "cv2": cv2, "np": np, "math": math, "os": os, "re": re, "time": time,
-    "threading": threading, "queue": queue, "datetime": datetime,
+    "threading": threading, "queue": queue, "datetime": datetime, "json": json,
     "argparse": argparse, "shutil": shutil, "subprocess": subprocess, "wave": wave,
     "sys": sys, "random": random, "deque": deque,
+    "urllib": types.SimpleNamespace(request=urllib.request, parse=urllib.parse),
     "mp": types.SimpleNamespace(Image=lambda **k: k["data"], ImageFormat=types.SimpleNamespace(SRGB=0)),
 }
 for node in tree.body:
@@ -797,7 +848,7 @@ for node in tree.body:
     if isinstance(node, (ast.Try, ast.Assign, ast.FunctionDef, ast.ClassDef)):
         if isinstance(node, ast.Assign):
             targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if any(t in ("cli_args", "ws_loop", "detector", "cap", "cam", "tracker", "audio_analyzer", "recorder", "base_options", "options") for t in targets):
+            if any(t in ("cli_args", "ws_loop", "detector", "cap", "cam", "tracker", "audio_analyzer", "lyrics_manager", "recorder", "base_options", "options") for t in targets):
                 continue
         if isinstance(node, ast.FunctionDef) and node.name in ("ws_handler", "start_ws_server", "send_command", "download_image"):
             continue
@@ -1378,6 +1429,118 @@ diff_mono = int(np.count_nonzero(hand_mono_fr != 50))
 diff_min = int(np.count_nonzero(hand_min_fr != 50))
 assert 200 < diff_min < diff_mono * 0.65, f"MINIMAL hand should be much sparser than MONOCHROME: min={diff_min} mono={diff_mono}"
 
+# 4. Persistent config.json (roundtrip, fallback JSON rusak, & --cam CLI precedence)
+with tempfile.TemporaryDirectory() as cfg_tmp:
+    cfg_p = os.path.join(cfg_tmp, "config.json")
+    assert ui_ns["load_user_config"](cfg_p) == ui_ns["DEFAULT_USER_CONFIG"]
+    with open(cfg_p, "w", encoding="utf-8") as cf:
+        cf.write("{invalid-json!!!")
+    assert ui_ns["load_user_config"](cfg_p) == ui_ns["DEFAULT_USER_CONFIG"]
+    custom_cfg = {
+        "theme": "DYNAMIC ALBUM",
+        "cam_index": 2,
+        "audio_reactive_enabled": False,
+        "lyrics_enabled": False,
+        "show_wireframe": True,
+        "show_perf_hud": True,
+    }
+    assert ui_ns["save_user_config"](custom_cfg, cfg_p) is True
+    assert ui_ns["load_user_config"](cfg_p) == custom_cfg
+    assert ui_ns["resolve_startup_cam_index"](ui_ns["parse_args"]([]), custom_cfg) == 2
+    assert ui_ns["resolve_startup_cam_index"](ui_ns["parse_args"](["--cam", "0"]), custom_cfg) == 0
+    assert ui_ns["resolve_startup_cam_index"](ui_ns["parse_args"](["--cam", "3"]), custom_cfg) == 3
+
+# 5. Cached Help Overlay ('h') + Startup Hint fade-out 6 detik
+ui_ns["_help_overlay_cache"].clear()
+fr_help = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+ui_ns["draw_help_overlay"](fr_help, theme_name="DYNAMIC ALBUM", accent_bgr=(80, 175, 240))
+assert (1920, 1080, "DYNAMIC ALBUM") in ui_ns["_help_overlay_cache"]
+assert int(np.count_nonzero(fr_help != 40)) > 50000, "Help overlay did not render panel"
+fr_hint_on = np.full((720, 1280, 3), 30, dtype=np.uint8)
+fr_hint_off = np.full((720, 1280, 3), 30, dtype=np.uint8)
+ui_ns["draw_startup_hint"](fr_hint_on, 1.0)
+ui_ns["draw_startup_hint"](fr_hint_off, 6.2)
+assert int(np.count_nonzero(fr_hint_on != 30)) > 50
+assert np.array_equal(fr_hint_off, np.full((720, 1280, 3), 30, dtype=np.uint8))
+
+# 6. 3D Cover Flow Perspective Warp (trapesium + cache) & Hand Parallax EMA/MINIMAL
+ui_ns["_warp3d_cache"].clear()
+w3_src = np.full((160, 160, 3), 210, dtype=np.uint8)
+wb_l, wa_l = ui_ns["warp_cover_3d"](w3_src, 180, -34.0, cache_url="https://ex.com/w3.jpg")
+wb_r, wa_r = ui_ns["warp_cover_3d"](w3_src, 180, 34.0, cache_url="https://ex.com/w3.jpg")
+wb_l2, _ = ui_ns["warp_cover_3d"](w3_src, 180, -34.0, cache_url="https://ex.com/w3.jpg")
+assert wb_l.shape == (180, 180, 3) and wa_l.shape == (180, 180)
+assert wb_l is wb_l2, "3D perspective warp cache did not hit"
+# Kolom sisi luar trapesium wajib lebih pendek secara vertikal dibanding sisi dalam
+col_h_l_outer = int(np.count_nonzero(wa_l[:, 28] > 128))
+col_h_l_inner = int(np.count_nonzero(wa_l[:, 175] > 128))
+col_h_r_inner = int(np.count_nonzero(wa_r[:, 4] > 128))
+col_h_r_outer = int(np.count_nonzero(wa_r[:, 151] > 128))
+assert 40 < col_h_l_outer < col_h_l_inner, f"Left 3D card not trapezoid: outer={col_h_l_outer} inner={col_h_l_inner}"
+assert 40 < col_h_r_outer < col_h_r_inner, f"Right 3D card not trapezoid: outer={col_h_r_outer} inner={col_h_r_inner}"
+
+px_s, py_s = ui_ns["update_hand_parallax"](0.0, 0.0, 1.0, 0.0, 0.05, "MONOCHROME")
+assert px_s > 0.25 and py_s < -0.25
+px_dec, _ = ui_ns["update_hand_parallax"](px_s, py_s, None, None, 0.05, "MONOCHROME")
+assert abs(px_dec) < abs(px_s)
+px_min, _ = ui_ns["update_hand_parallax"](0.0, 0.0, 1.0, 0.5, 0.05, "MINIMAL")
+assert px_min < px_s * 0.25, f"MINIMAL parallax not damped: min={px_min} mono={px_s}"
+
+# 7. Live Synced Lyrics: parse_lrc_lines, clean_track_query, mocked AsyncLyricsManager (hit + offline fallback), MINIMAL 1-baris
+assert ui_ns["clean_track_query"]("Midnight City (Official Video) feat. M83", "M83") == ("M83", "Midnight City")
+assert ui_ns["clean_track_query"]("Nujabes - Luv(sic) [Remastered 2020]", "") == ("Nujabes", "Luv(sic)")
+parsed_lrc = ui_ns["parse_lrc_lines"]("[ar:Artist]\n[00:10.50][00:45.00]Chorus line\n[00:05.00]First line\n[00:20.250]Second line\n")
+assert [(round(s, 2), t) for s, t in parsed_lrc] == [
+    (5.0, "First line"), (10.5, "Chorus line"), (20.25, "Second line"), (45.0, "Chorus line")
+]
+assert ui_ns["lookup_synced_lyric_lines"](parsed_lrc, 6.0) == ("First line", "Chorus line")
+assert ui_ns["lookup_synced_lyric_lines"](parsed_lrc, 21.0) == ("Second line", "Chorus line")
+
+mock_http_calls = [0]
+class _FakeHTTPResp:
+    def __init__(self, data):
+        self._data = data
+    def read(self):
+        return self._data
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+def _ok_opener(req, timeout=4.0):
+    mock_http_calls[0] += 1
+    payload = json.dumps({"syncedLyrics": "[00:04.00]Line One\n[00:10.00]Line Two"}).encode("utf-8")
+    return _FakeHTTPResp(payload)
+
+lm_ok = ui_ns["AsyncLyricsManager"](opener=_ok_opener).start()
+lm_ok.request_track("Artist X", "Song Y (Official Audio)")
+dl_lrc = time.perf_counter() + 1.5
+while lm_ok.get_synced_lines(5.0)[0] == "" and time.perf_counter() < dl_lrc:
+    time.sleep(0.01)
+assert lm_ok.get_synced_lines(5.0) == ("Line One", "Line Two")
+lm_ok.request_track("Artist X", "Song Y")
+assert mock_http_calls[0] == 1, "Normalized cache key should avoid duplicate LRCLIB fetch"
+lm_ok.stop()
+
+def _offline_opener(req, timeout=4.0):
+    raise OSError("network offline")
+
+lm_off = ui_ns["AsyncLyricsManager"](opener=_offline_opener).start()
+lm_off.request_track("Offline Artist", "Offline Song")
+time.sleep(0.06)
+assert lm_off.get_synced_lines(5.0, live_fallback="Fallback DOM lyric") == ("Fallback DOM lyric", "")
+assert lm_off.get_synced_lines(5.0, live_fallback="") == ("", "")
+lm_off.stop()
+
+fr_lyr_mono = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+fr_lyr_min = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+fr_lyr_wall = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+ui_ns["draw_lyrics_overlay"](fr_lyr_mono, "Active Lyric Line", "Upcoming Lyric Preview", mode="carousel", theme_name="MONOCHROME")
+ui_ns["draw_lyrics_overlay"](fr_lyr_min, "Active Lyric Line", "Upcoming Lyric Preview", mode="carousel", theme_name="MINIMAL")
+ui_ns["draw_lyrics_overlay"](fr_lyr_wall, "Active Lyric Line", "Upcoming Lyric Preview", mode="wall", theme_name="MONOCHROME")
+assert int(np.count_nonzero(fr_lyr_wall != 30)) == 0, "Lyrics must NOT render in wall mode"
+assert int(np.count_nonzero(fr_lyr_mono != 30)) > int(np.count_nonzero(fr_lyr_min != 30)) + 200, "MINIMAL should render only 1 lyric line"
+
 # Kembalikan now_playing ke info untuk smoke test & benchmark 1080p
 ui_ns["now_playing"].update(info)
 ui_ns["now_playing"]["current_sec"] = 150.0
@@ -1411,11 +1574,12 @@ for mode, v_mode, pinch_d, p_dir, pt_t, pt_lock, playing_flag in (
     ui_ns["draw_hud"](fr, True, True)
     ui_ns["draw_toast"](fr, "PLAY / PAUSE", 0.3)
 
-# Warm 1080p end-to-end render benchmarks (DYNAMIC ALBUM + glow + atmospheric tint + trail + 16 particles)
+# Warm 1080p end-to-end render benchmarks (DYNAMIC ALBUM + 3D Cover Flow + Parallax + Synced Lyrics + Glow + Trail + Particles)
 raw_bench_720 = np.full((720, 1280, 3), 80, dtype=np.uint8)
 bench_trail = deque([(800.0 + bi * 5.0, 300.0 - bi * 2.0) for bi in range(14)], maxlen=14)
 bench_parts = [[900.0 + bi * 4.0, 520.0 - bi * 3.0, 0.0, -40.0, 0.6, 0.8, 2] for bi in range(16)]
 bench_accent = (80, 165, 232)
+bench_parallax = (0.45, -0.25)
 
 ui_ns["ui_anim"]["card_anim"] = 1.0
 ui_ns["ui_anim"]["grid_anim"] = 0.0
@@ -1423,7 +1587,8 @@ ui_ns["ui_anim"]["carousel_anim"] = 0.0
 for _ in range(10):
     fr_p = ui_ns["prepare_canvas_frame"](raw_bench_720, 500, 1920, 1080, dim_alpha=1.0)
     ui_ns["draw_beat_particles"](fr_p, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
-    ui_ns["draw_ar_card"](fr_p, info, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_card"](fr_p, info, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM", bottom_lift_px=72, parallax=bench_parallax)
+    ui_ns["draw_lyrics_overlay"](fr_p, "We are standing on the edge of sound", "Everything slows down tonight", mode="player", accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hand_trail"](fr_p, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hand_visual"](fr_p, (844, 280), (958, 498), False, False, 103.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hud"](fr_p, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
@@ -1432,7 +1597,8 @@ t0 = time.perf_counter()
 for _ in range(40):
     fr_p = ui_ns["prepare_canvas_frame"](raw_bench_720, 500, 1920, 1080, dim_alpha=1.0)
     ui_ns["draw_beat_particles"](fr_p, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
-    ui_ns["draw_ar_card"](fr_p, info, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_card"](fr_p, info, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM", bottom_lift_px=72, parallax=bench_parallax)
+    ui_ns["draw_lyrics_overlay"](fr_p, "We are standing on the edge of sound", "Everything slows down tonight", mode="player", accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hand_trail"](fr_p, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hand_visual"](fr_p, (844, 280), (958, 498), False, False, 103.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hud"](fr_p, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
@@ -1442,12 +1608,12 @@ player_ms = (time.perf_counter() - t0) * 1000.0 / 40.0
 for k in range(25):
     ui_ns["update_ui_anim"](110.0 + k * 0.016, True, info, False, mode="wall", carousel_target=2, carousel_count=len(grid_sample))
     fr_w = ui_ns["prepare_canvas_frame"](raw_bench_720, 501, 1920, 1080, dim_alpha=0.72, tint_bgr=bench_accent, tint_strength=0.065)
-    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM", parallax=bench_parallax)
 t0 = time.perf_counter()
 for _ in range(40):
     fr_w = ui_ns["prepare_canvas_frame"](raw_bench_720, 501, 1920, 1080, dim_alpha=0.72, tint_bgr=bench_accent, tint_strength=0.065)
     ui_ns["draw_beat_particles"](fr_w, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
-    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_grid"](fr_w, grid_sample, (960, 540), dim_applied=True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM", parallax=bench_parallax)
     ui_ns["draw_hand_trail"](fr_w, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hand_visual"](fr_w, (960, 540), (958, 498), True, False, 111.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hud"](fr_w, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
@@ -1457,19 +1623,28 @@ wall_ms = (time.perf_counter() - t0) * 1000.0 / 40.0
 for k in range(25):
     ui_ns["update_ui_anim"](120.0 + k * 0.016, True, info, False, mode="carousel", carousel_target=2, carousel_count=len(grid_sample))
     fr_c = ui_ns["prepare_canvas_frame"](raw_bench_720, 502, 1920, 1080, dim_alpha=0.60, tint_bgr=bench_accent, tint_strength=0.065)
-    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM", parallax=bench_parallax)
 t0 = time.perf_counter()
 for _ in range(40):
     fr_c = ui_ns["prepare_canvas_frame"](raw_bench_720, 502, 1920, 1080, dim_alpha=0.60, tint_bgr=bench_accent, tint_strength=0.065)
     ui_ns["draw_beat_particles"](fr_c, bench_parts, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
-    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
+    ui_ns["draw_ar_carousel"](fr_c, grid_sample, info, 2, now_ts=121.0, dim_applied=True, audio_level=0.65, audio_bands=aa_b1, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM", parallax=bench_parallax)
+    ui_ns["draw_lyrics_overlay"](fr_c, "We are standing on the edge of sound", "Everything slows down tonight", mode="carousel", accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hand_trail"](fr_c, bench_trail, 1.5, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hand_visual"](fr_c, (844, 280), (958, 498), True, False, 121.0, audio_level=0.65, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_hud"](fr_c, True, True, accent_bgr=bench_accent, theme_name="DYNAMIC ALBUM")
     ui_ns["draw_perf_hud"](fr_c, 60.0, 30.0, 11.0)
 car_ms = (time.perf_counter() - t0) * 1000.0 / 40.0
 
+# Benchmark cached Help Overlay @ 1080p
+ui_ns["draw_help_overlay"](fr_p, theme_name="DYNAMIC ALBUM", accent_bgr=bench_accent)
+t0 = time.perf_counter()
+for _ in range(40):
+    ui_ns["draw_help_overlay"](fr_p, theme_name="DYNAMIC ALBUM", accent_bgr=bench_accent)
+help_ms = (time.perf_counter() - t0) * 1000.0 / 40.0
+
 assert player_ms < 14.0 and wall_ms < 14.0 and car_ms < 14.0, (
     f"1080p render exceeded 14ms target: player={player_ms:.2f}ms wall35={wall_ms:.2f}ms carousel={car_ms:.2f}ms"
 )
-print(f"ALL_GESTURE_TOGGLE_TESTS_OK (1080p AFTER player={player_ms:.2f}ms carousel={car_ms:.2f}ms wall35={wall_ms:.2f}ms)")
+assert help_ms < 2.5, f"Cached help overlay too slow @ 1080p: {help_ms:.2f}ms"
+print(f"ALL_GESTURE_TOGGLE_TESTS_OK (1080p AFTER player={player_ms:.2f}ms carousel={car_ms:.2f}ms wall35={wall_ms:.2f}ms help={help_ms:.2f}ms)")
