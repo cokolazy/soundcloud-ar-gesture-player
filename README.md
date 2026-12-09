@@ -25,6 +25,11 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 ├── soundcloud_extension/         # Chrome Extension (SoundCloud, YouTube Music, Spotify Web)
 │   ├── manifest.json
 │   └── content.js
+├── web/                          # Versi Web App 100% client-side (Vite + MediaPipe + Web Audio, siap Vercel)
+│   ├── public/hand_landmarker.task
+│   ├── src/
+│   ├── vercel.json
+│   └── package.json
 ├── ar_music_gesture_player.spec  # Konfigurasi PyInstaller --onedir
 ├── build_exe.bat                 # Script build standalone dist/ARMusicGesturePlayer/
 ├── start_soundcloud_ar.bat       # Launcher Windows satu-klik (mendukung --cam)
@@ -65,6 +70,26 @@ Untuk membagikan aplikasi sebagai file `.exe` mandiri tanpa mewajibkan pengguna 
    ```
 2. Jalankan `build_exe.bat` (membaca `ar_music_gesture_player.spec` mode `--onedir`).
 3. Hasil build siap pakai berada di `dist\ARMusicGesturePlayer\ARMusicGesturePlayer.exe` (folder tersebut dapat di-zip lalu diunggah ke **GitHub Releases**; rekaman `recordings/` tetap tersimpan rapi di sebelah `.exe`).
+
+## Web Version (Vercel)
+
+Versi browser 100% client-side tersedia di folder `web/` (Vite + `@mediapipe/tasks-vision` + Web Audio API 8 *synth loops* prosedural + drag-and-drop MP3 lokal + LRCLIB synced lyrics + clean WebM video/audio recorder):
+
+- **Jalankan lokal:**
+  ```bash
+  cd web
+  npm install
+  npm run dev
+  ```
+- **Build produksi:**
+  ```bash
+  cd web
+  npm run build
+  ```
+- **Deploy ke Vercel:**
+  1. Import repository ini di Vercel.
+  2. Set **Root Directory** ke `web` (Framework Preset: `Vite`, Build Command: `npm run build`, Output Directory: `dist`).
+  3. Deploy — `web/public/hand_landmarker.task` langsung disajikan statis dan webcam diproses penuh secara lokal di browser.
 
 ## Hand Gestures
 

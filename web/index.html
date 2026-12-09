@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AR Music Gesture Player — Web</title>
+  </head>
+  <body>
+    <video id="webcam" playsinline muted></video>
+    <canvas id="ar-canvas"></canvas>
+
+    <div id="rec-indicator" class="rec-indicator hidden" aria-live="polite">
+      <span class="rec-dot"></span>
+      <span id="rec-timer">REC 00:00</span>
+    </div>
+
+    <div id="start-screen" class="start-screen">
+      <div class="start-panel">
+        <div class="start-eyebrow">SPATIAL AUDIO INTERFACE · 60 FPS</div>
+        <h1 class="start-title">AR Music Gesture Player</h1>
+        <p class="start-desc">
+          Control 35-card Magnetic Wall, 3D Cover Flow Carousel, Dynamic Album themes, procedural Web Audio loops, or dropped MP3 tracks with MediaPipe hand tracking.
+        </p>
+        <div class="start-actions">
+          <button id="btn-start-cam" class="btn-primary" type="button">START CAMERA</button>
+          <button id="btn-demo-nocam" class="btn-secondary" type="button">TRY DEMO WITHOUT CAMERA</button>
+        </div>
+        <div id="cam-status" class="cam-status">Ready · 100% client-side, video never leaves your browser.</div>
+      </div>
+    </div>
+
+    <div id="drop-overlay" class="drop-overlay hidden">
+      <div class="drop-box">
+        <div class="drop-title">DROP AUDIO FILES HERE</div>
+        <div class="drop-sub">.mp3 · .wav · .ogg · .m4a — added to front of Carousel</div>
+      </div>
+    </div>
+
+    <div id="control-bar" class="control-bar">
+      <button id="btn-play" class="ctrl-btn" type="button" title="Play / Pause (Space)">Play</button>
+      <button id="btn-mode" class="ctrl-btn" type="button" title="Cycle Mode (G)">Player</button>
+      <button id="btn-rec" class="ctrl-btn" type="button" title="Clean Record WebM (R)">Rec [R]</button>
+      <button id="btn-theme" class="ctrl-btn" type="button" title="Cycle Visual Theme (T)">Theme: Mono</button>
+      <button id="btn-lyrics" class="ctrl-btn" type="button" title="Toggle Synced Lyrics (L)">Lyrics: ON</button>
+      <button id="btn-audio" class="ctrl-btn" type="button" title="Toggle Audio-Reactive (A)">Audio: ON</button>
+      <button id="btn-cam" class="ctrl-btn" type="button" title="Switch Camera (C)">Cam</button>
+      <button id="btn-upload" class="ctrl-btn" type="button" title="Load Local MP3 / WAV">+ Audio</button>
+      <button id="btn-help" class="ctrl-btn" type="button" title="Help Overlay (H)">Help [H]</button>
+      <button id="btn-hide-ui" class="ctrl-btn ctrl-subtle" type="button" title="Hide Controls (U)">Hide</button>
+      <input id="audio-file-input" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a" multiple hidden />
+    </div>
+
+    <button id="btn-show-ui" class="show-ui-btn hidden" type="button" title="Show Controls (U)">UI [U]</button>
+
+    <div id="help-overlay" class="help-overlay hidden" role="dialog" aria-modal="true" aria-label="Controls Help">
+      <div class="help-panel">
+        <div class="help-header">
+          <span class="help-title">AR MUSIC GESTURE PLAYER · CONTROLS</span>
+          <span id="help-theme-tag" class="help-theme">THEME: MONOCHROME</span>
+        </div>
+        <div class="help-columns">
+          <div class="help-col">
+            <div class="help-col-title">HAND GESTURES</div>
+            <div class="help-row"><span class="hk">PEACE (2)</span><span class="hd">Toggle 35-Card Wall / Player</span></div>
+            <div class="help-row"><span class="hk">POINT / HOVER</span><span class="hd">Focus Wall Card + Hand Parallax</span></div>
+            <div class="help-row"><span class="hk">PINCH</span><span class="hd">Open Wall Card · Play/Pause in Player/Carousel</span></div>
+            <div class="help-row"><span class="hk">SWIPE L / R</span><span class="hd">Prev / Next Track in Carousel &amp; Player</span></div>
+          </div>
+          <div class="help-col">
+            <div class="help-col-title">KEYBOARD SHORTCUTS</div>
+            <div class="help-row"><span class="hk">[H]</span><span class="hd">Toggle Help Overlay</span></div>
+            <div class="help-row"><span class="hk">[T]</span><span class="hd">Cycle Theme (Mono / Dynamic / Minimal)</span></div>
+            <div class="help-row"><span class="hk">[L] / [A]</span><span class="hd">Toggle Synced Lyrics / Audio-Reactive</span></div>
+            <div class="help-row"><span class="hk">[R]</span><span class="hd">Start / Stop Clean WebM + Audio Rec</span></div>
+            <div class="help-row"><span class="hk">[C] / [U]</span><span class="hd">Switch Camera / Hide Control Bar</span></div>
+            <div class="help-row"><span class="hk">[G] / [&larr; &rarr;]</span><span class="hd">Cycle View / Prev &amp; Next Track</span></div>
+            <div class="help-row"><span class="hk">[Space] / [F]</span><span class="hd">Play-Pause / Fullscreen</span></div>
+          </div>
+        </div>
+        <div class="help-footer">
+          <span class="help-tip">Tip: Drag &amp; drop any .mp3 / .wav onto the screen anytime.</span>
+          <button id="btn-close-help" class="btn-secondary" type="button">[H] CLOSE</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
