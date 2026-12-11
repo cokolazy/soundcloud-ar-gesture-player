@@ -1,6 +1,6 @@
 # AR Music Gesture Player
 
-Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis webcam **60 FPS** (`OpenCV` + `MediaPipe`) yang terhubung real-time ke **SoundCloud**, **YouTube Music**, dan **Spotify Web** via ekstensi Chrome WebSocket.
+Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis webcam **60 FPS** (`OpenCV` + `MediaPipe`) yang terhubung real-time ke **SoundCloud**, **YouTube Music**, **Spotify Web**, dan **Octave Streaming** via ekstensi Chrome WebSocket.
 
 <!-- Preview Showcase Placeholder
 ![AR Music Gesture Player Demo Preview](docs/preview.gif)
@@ -8,7 +8,7 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 
 ## Fitur Unggulan
 
-- **Multi-Platform Browser Adapter**: Mendukung **SoundCloud** (`soundcloud.com`), **YouTube Music** (`music.youtube.com`), dan **Spotify Web** (`open.spotify.com`) dengan format WebSocket seragam (`ws://localhost:8765`).
+- **Multi-Platform Browser Adapter**: Mendukung **SoundCloud** (`soundcloud.com`), **YouTube Music** (`music.youtube.com`), **Spotify Web** (`open.spotify.com`), dan **Octave Streaming** (`octavestreaming.com`) dengan format WebSocket seragam (`ws://localhost:8765`).
 - **60 FPS Decoupled Pipeline**: `ThreadedCamera` (probe backend MSMF/DSHOW anti layar hitam) + `AsyncHandTracker` (MediaPipe VIDEO mode) + hybrid 60 FPS frame pacer.
 - **Native High-DPI 1080p**: UI crisp di `1280x720` (windowed) maupun `1920x1080` (fullscreen/maximized).
 - **Dynamic Visual AR Engine (`t`)**: 3 tema instan — `MONOCHROME`, `DYNAMIC ALBUM` (warna aksen elegan diekstrak 1x per sampul + transisi EMA halus), dan `MINIMAL` — lengkap dengan **Kinetic Hand Trail** serta **Beat Micro-Particles**.
@@ -22,7 +22,7 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 ```text
 .
 ├── soundcloud_ar_player.py       # Aplikasi utama AR 60 FPS + WebSocket server + Dynamic AR Engine
-├── soundcloud_extension/         # Chrome Extension (SoundCloud, YouTube Music, Spotify Web)
+├── soundcloud_extension/         # Chrome Extension (SoundCloud, YouTube Music, Spotify Web, Octave)
 │   ├── manifest.json
 │   └── content.js
 ├── web/                          # Versi Web App 100% client-side (Vite + MediaPipe + Web Audio, siap Vercel)
@@ -52,7 +52,7 @@ Kontroler musik **Augmented Reality** bergaya editorial TouchDesigner berbasis w
 2. Pasang ekstensi Chrome:
    - Buka `chrome://extensions` dan aktifkan **Developer mode**.
    - Klik **Load unpacked** lalu pilih folder `soundcloud_extension/`.
-3. Buka **SoundCloud**, **YouTube Music**, atau **Spotify Web** di Chrome.
+3. Buka **SoundCloud**, **YouTube Music**, **Spotify Web**, atau **Octave Streaming** (`octavestreaming.com`) di Chrome.
 4. Jalankan aplikasi:
    - Klik ganda `start_soundcloud_ar.bat` (kamera default `#0`), atau
    - Lewat terminal untuk memilih kamera tertentu:

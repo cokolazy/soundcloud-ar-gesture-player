@@ -13,6 +13,7 @@ function detectPlatform(hostnameOverride) {
     const host = String(rawHost || "").toLowerCase();
     if (host.includes("music.youtube.com")) return "YOUTUBE MUSIC";
     if (host.includes("spotify.com")) return "SPOTIFY";
+    if (host.includes("octavestreaming.com")) return "OCTAVE";
     return "SOUNDCLOUD";
 }
 
@@ -20,7 +21,10 @@ function clickVisibleButton(selectors) {
     for (const selector of selectors) {
         const buttons = document.querySelectorAll(selector);
         for (const btn of buttons) {
-            if (btn.offsetParent !== null) {
+            const hasVisibleRect = typeof btn.getBoundingClientRect === "function"
+                ? (() => { const r = btn.getBoundingClientRect(); return !r || (r.width > 0 && r.height > 0); })()
+                : true;
+            if (btn.offsetParent !== null && hasVisibleRect) {
                 btn.click();
                 return true;
             }
@@ -1324,6 +1328,451 @@ function _spHandlePlayGridItem(data) {
     return { ok: true, method, title: entry.title };
 }
 
+// =========================================================================
+// ADAPTER: OCTAVE STREAMING (octavestreaming.com)
+// =========================================================================
+function _octIsVisibleAllowFixed(el, minOpacity = 0.05) {
+    if (!el) return false;
+    const st = (typeof window !== "undefined" && typeof window.getComputedStyle === "function")
+        ? window.getComputedStyle(el)
+        : null;
+    if (st) {
+        if (st.display === "none" || st.visibility === "hidden") return false;
+        if (st.opacity !== undefined && parseFloat(st.opacity) < minOpacity) return false;
+    }
+    const isFixed = st && st.position === "fixed";
+    if (!isFixed && el.offsetParent === null) return false;
+    if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (rect && (rect.width <= 0 || rect.height <= 0)) return false;
+    }
+    return true;
+}
+
+function _octIsBtnVisible(el) {
+    if (!_octIsVisibleAllowFixed(el, 0.05)) return false;
+    const st = (typeof window !== "undefined" && typeof window.getComputedStyle === "function")
+        ? window.getComputedStyle(el)
+        : null;
+    if (st && st.pointerEvents === "none") return false;
+    return true;
+}
+
+function _octFindActiveAudio() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return null;
+    const audios = document.querySelectorAll("audio");
+    let firstAudio = null;
+    for (const a of audios) {
+        if (!firstAudio) firstAudio = a;
+        if (a && (a.currentSrc || a.src || (Number.isFinite(a.duration) && a.duration > 0) || !a.paused)) {
+            return a;
+        }
+    }
+    return firstAudio;
+}
+
+function _octFallbackPlayPause() {
+    const audio = _octFindActiveAudio();
+    if (!audio) return false;
+    try {
+        if (audio.paused) {
+            if (typeof audio.play === "function") audio.play();
+        } else if (typeof audio.pause === "function") {
+            audio.pause();
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+function _octHasVisibleButton(selectors) {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return false;
+    for (const sel of selectors) {
+        for (const btn of document.querySelectorAll(sel)) {
+            if (_octIsBtnVisible(btn)) return true;
+        }
+    }
+    return false;
+}
+
+function _octGetIsPlaying() {
+    if (_octHasVisibleButton([
+        '.glass-bar button[aria-label="Pause"]',
+        'button[aria-label="Pause"]',
+        '.glass-bar button[aria-label*="Pause" i]',
+        'button[aria-label*="Pause" i]'
+    ])) {
+        return true;
+    }
+    const audio = _octFindActiveAudio();
+    if (audio && audio.paused === false) return true;
+
+    if (_octHasVisibleButton([
+        '.glass-bar button[aria-label="Play"]',
+        'button[aria-label="Play"]',
+        '.glass-bar button[aria-label*="Play" i]',
+        'button[aria-label*="Play" i]'
+    ])) {
+        return false;
+    }
+    if (audio && typeof audio.paused === "boolean") return !audio.paused;
+
+    const mediaSession = typeof navigator !== "undefined" ? navigator.mediaSession : null;
+    if (mediaSession && mediaSession.playbackState === "playing") return true;
+    return false;
+}
+
+function _octFindPlayerHost() {
+    if (typeof document === "undefined") return null;
+    if (typeof document.querySelectorAll === "function") {
+        for (const el of document.querySelectorAll('[data-np-zoom-host="true"]')) {
+            if (_octIsVisibleAllowFixed(el, 0.5)) return el;
+        }
+        for (const el of document.querySelectorAll('.glass-bar')) {
+            if (_octIsVisibleAllowFixed(el, 0.5)) return el;
+        }
+        for (const btn of document.querySelectorAll('button[aria-label*="Play" i], button[aria-label*="Pause" i]')) {
+            if (!_octIsBtnVisible(btn)) continue;
+            const ancestor = typeof btn.closest === "function"
+                ? btn.closest('.glass-bar, footer, [role="contentinfo"], [class*="player" i], [class*="bar" i]')
+                : null;
+            if (ancestor) return ancestor;
+            if (btn.parentElement) return btn.parentElement;
+        }
+    }
+    return typeof document.querySelector === "function"
+        ? _queryFirst(document, ['[data-np-zoom-host="true"]', '.glass-bar'])
+        : null;
+}
+
+const _OCT_TIME_ONLY_RE = /^[-−]?\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:\/|\||-|·|\s)\s*[-−]?\d{1,2}:\d{2}(?::\d{2})?)*$/;
+
+function _octCollectCleanLines(root) {
+    const out = [];
+    const seen = new Set();
+    const pushLine = (raw) => {
+        for (const part of String(raw || "").split(/\r?\n/)) {
+            const txt = part.replace(/\s+/g, " ").trim();
+            if (!txt || isNoiseCardToken(txt) || _OCT_TIME_ONLY_RE.test(txt)) continue;
+            const low = txt.toLowerCase();
+            if (seen.has(low)) continue;
+            seen.add(low);
+            out.push(txt);
+        }
+    };
+    if (!root) return out;
+
+    const titleEl = _queryFirst(root, [
+        '[data-testid*="title" i]',
+        '[class*="track-title" i]',
+        '[class*="song-title" i]',
+        '[class*="title" i] a',
+        '[class*="title" i]',
+        'h1', 'h2', 'h3', 'strong'
+    ]);
+    const artistEl = _queryFirst(root, [
+        '[data-testid*="artist" i]',
+        '[class*="artist" i] a',
+        '[class*="artist" i]',
+        '[class*="author" i]',
+        '[class*="subtitle" i]',
+        'a[href*="/artist"]'
+    ]);
+    if (titleEl) pushLine(_readText(titleEl));
+    if (artistEl) pushLine(_readText(artistEl));
+
+    if (out.length < 2 && typeof root.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll('a, p, span, div, h1, h2, h3, strong')) {
+            if (!el || el.tagName === "BUTTON") continue;
+            if (typeof el.closest === "function" && el.closest('button, [role="button"]')) continue;
+            if (el.children && el.children.length > 0) continue;
+            pushLine(_readText(el));
+            if (out.length >= 3) break;
+        }
+    }
+    if (out.length === 0) pushLine(_readText(root));
+    return out;
+}
+
+function _octParseDocTitle() {
+    if (typeof document === "undefined" || !document.title) return { title: "", artist: "" };
+    const cleanDoc = String(document.title)
+        .replace(/\s*[-|·—–]\s*Octave(?:\s+Streaming)?\s*$/i, "")
+        .trim();
+    if (!cleanDoc) return { title: "", artist: "" };
+    for (const sep of [' · ', ' — ', ' – ', ' - ']) {
+        const idx = cleanDoc.indexOf(sep);
+        if (idx > 0 && idx < cleanDoc.length - sep.length) {
+            const left = cleanDoc.slice(0, idx).trim();
+            const right = cleanDoc.slice(idx + sep.length).trim();
+            return {
+                title: !isInvalidTrackText(left) ? left : "",
+                artist: !isInvalidTrackText(right) ? right : ""
+            };
+        }
+    }
+    return { title: !isInvalidTrackText(cleanDoc) ? cleanDoc : "", artist: "" };
+}
+
+function _octGetNowPlayingMeta() {
+    const host = _octFindPlayerHost();
+    const glassBar = typeof document !== "undefined" && typeof document.querySelector === "function"
+        ? document.querySelector('.glass-bar')
+        : null;
+
+    let cover = "";
+    for (const container of [host, glassBar]) {
+        if (!container) continue;
+        cover = extractArtworkUrl(container);
+        if (cover) break;
+    }
+
+    let title = "";
+    let artist = "";
+    for (const container of [host, glassBar]) {
+        if (!container) continue;
+        const lines = _octCollectCleanLines(container);
+        if (!title && lines[0]) title = lines[0];
+        if (!artist && lines[1]) artist = lines[1];
+        if (title && artist) break;
+    }
+
+    const ms = _readMediaSessionFallback(null);
+    if (!title && ms.title) title = ms.title;
+    if (!artist && ms.artist) artist = ms.artist;
+    if (!cover && ms.cover) cover = ms.cover;
+
+    if (!title || !artist) {
+        const docMeta = _octParseDocTitle();
+        if (!title && docMeta.title) title = docMeta.title;
+        if (!artist && docMeta.artist) artist = docMeta.artist;
+    }
+
+    return { title, artist, cover };
+}
+
+function _octGetPlaybackProgress() {
+    const audio = _octFindActiveAudio();
+    if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
+        return _buildProgressResult(Number(audio.currentTime) || 0, Number(audio.duration));
+    }
+
+    const host = _octFindPlayerHost() || (typeof document !== "undefined" ? document : null);
+    let curSec = NaN;
+    let durSec = NaN;
+    if (host) {
+        const txt = _readText(host);
+        const timeMatches = txt.match(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g) || [];
+        if (timeMatches.length >= 1) curSec = parseTimeString(timeMatches[0]);
+        if (timeMatches.length >= 2) durSec = parseTimeString(timeMatches[timeMatches.length - 1]);
+
+        const slider = typeof host.querySelector === "function"
+            ? _queryFirst(host, ['[role="slider"]', 'input[type="range"]'])
+            : null;
+        if (slider) {
+            const rawVal = Number(typeof slider.getAttribute === "function"
+                ? (slider.getAttribute('aria-valuenow') ?? slider.value)
+                : slider.value);
+            const rawMax = Number(typeof slider.getAttribute === "function"
+                ? (slider.getAttribute('aria-valuemax') ?? slider.max)
+                : slider.max);
+            if (Number.isFinite(rawVal) && Number.isFinite(rawMax) && rawMax > 0) {
+                if (rawMax > 1 && rawMax !== 100 && (!Number.isFinite(durSec) || durSec <= 0)) {
+                    return _buildProgressResult(rawVal, rawMax);
+                }
+                if (Number.isFinite(durSec) && durSec > 0) {
+                    const useCur = Number.isFinite(curSec) ? curSec : (rawVal / rawMax) * durSec;
+                    return _buildProgressResult(useCur, durSec);
+                }
+                const pct = Math.max(0, Math.min(1, rawVal / rawMax));
+                return {
+                    progress: Number(pct.toFixed(4)),
+                    currentStr: formatTime(Number.isFinite(curSec) ? curSec : 0),
+                    durationStr: "--:--",
+                    currentSec: Number.isFinite(curSec) ? Number(curSec.toFixed(3)) : 0,
+                    durationSec: 0
+                };
+            }
+        }
+    }
+
+    if (Number.isFinite(curSec) && Number.isFinite(durSec) && durSec > 0) {
+        return _buildProgressResult(curSec, durSec);
+    }
+    return _buildProgressResult(0, 0);
+}
+
+function _octIsImgAtLeast50(img) {
+    if (!img) return false;
+    if (typeof img.getBoundingClientRect === "function") {
+        const rect = img.getBoundingClientRect();
+        if (rect && (rect.width > 0 || rect.height > 0)) {
+            return rect.width >= 50 && rect.height >= 50;
+        }
+    }
+    const iw = Math.max(Number(img.width) || 0, Number(img.naturalWidth) || 0);
+    const ih = Math.max(Number(img.height) || 0, Number(img.naturalHeight) || 0);
+    if (iw > 0 || ih > 0) return iw >= 50 && ih >= 50;
+    return img.complete === false && Boolean(_getImgUrl(img));
+}
+
+function _octScanGridItems() {
+    if (typeof document === "undefined") return [];
+    const root = _queryFirst(document, ['main', '[role="main"]', '#root', '#app']) || document.body;
+    if (!root || typeof root.querySelectorAll !== "function") return [];
+
+    const items = [];
+    const newGridElements = [];
+    const seenBaseUrls = new Set();
+    const seenNormUrls = new Set();
+    const seenTitleArtist = new Set();
+
+    for (const img of root.querySelectorAll('img')) {
+        if (items.length >= MAX_GRID_ITEMS) break;
+        if (typeof img.closest === "function" && img.closest('.glass-bar, [data-np-zoom-host="true"], aside, nav, header, footer, [aria-hidden="true"]')) {
+            continue;
+        }
+        if (!_isElementVisible(img) || !_octIsImgAtLeast50(img)) continue;
+
+        const cover = _getImgUrl(img);
+        if (!cover) continue;
+
+        const baseUrl = cover.split('#')[0].split('?')[0].toLowerCase();
+        const normUrl = normalizeCoverUrl(cover) || baseUrl;
+        if (seenBaseUrls.has(baseUrl) || seenNormUrls.has(normUrl)) continue;
+
+        const cardEl = _climbToCardContainer(
+            img,
+            'a[href], button, [role="button"], [role="listitem"], [role="row"], article, li, [class*="card" i], [class*="tile" i], [class*="item" i], [class*="album" i], [class*="track" i]',
+            root
+        );
+        if (!cardEl || cardEl === root || cardEl === document.body) continue;
+        if (typeof cardEl.closest === "function" && cardEl.closest('.glass-bar, [data-np-zoom-host="true"], aside, nav, header, footer, [aria-hidden="true"]')) {
+            continue;
+        }
+        if (!_isElementVisible(cardEl)) continue;
+
+        const lines = _octCollectCleanLines(cardEl);
+        let title = lines[0] || "";
+        let artist = lines[1] || "";
+        if (!title) {
+            const alt = String(img.alt || (typeof img.getAttribute === "function" ? img.getAttribute('alt') : "") || "").trim();
+            if (!isNoiseCardToken(alt)) title = alt;
+        }
+        if (!title) {
+            const lbl = _readCardLabel(cardEl);
+            if (!isNoiseCardToken(lbl)) title = lbl;
+        }
+        if (isInvalidTrackText(title)) continue;
+
+        const taKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
+        if (seenTitleArtist.has(taKey)) continue;
+
+        seenBaseUrls.add(baseUrl);
+        seenNormUrls.add(normUrl);
+        seenTitleArtist.add(taKey);
+
+        const index = items.length;
+        const id = makeStableItemId(normUrl, title);
+        items.push({ index, id, title, artist, cover });
+        newGridElements.push({ index, id, title, artist, normUrl, cardEl, imgEl: img });
+    }
+
+    gridElements = newGridElements;
+    return items;
+}
+
+function _octFindPageMainPlayButton() {
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return null;
+    for (const sel of [
+        'button[aria-label="Play All" i]',
+        'main [class*="hero" i] button[aria-label*="Play" i]',
+        'main [class*="action" i] button[aria-label*="Play" i]',
+        'button[aria-label="Play"]',
+        'main button[aria-label*="Play" i]',
+        'main button[aria-label*="Putar" i]'
+    ]) {
+        for (const btn of document.querySelectorAll(sel)) {
+            if (typeof btn.closest === "function" && btn.closest('.glass-bar, [data-np-zoom-host="true"], nav, header, footer')) continue;
+            if (!btn.disabled && _octIsBtnVisible(btn) && !_isNonPlayButton(btn)) return btn;
+        }
+    }
+    return null;
+}
+
+function _octHandlePlayGridItem(data) {
+    const beforeNp = getNowPlaying("OCTAVE");
+    const beforeTrack = (beforeNp && beforeNp.title ? beforeNp.title : "").trim().toLowerCase();
+    const beforePlaying = _octGetIsPlaying();
+    const beforeUrl = typeof location !== "undefined" ? location.href : "";
+
+    const entry = findConnectedCardEntry(data);
+    if (!entry || !entry.cardEl) {
+        return _emitPlayNotFound(data, beforeTrack);
+    }
+
+    const cardEl = entry.cardEl;
+    _dispatchHover(cardEl, entry.imgEl);
+
+    let method = "octave_card_hover_pending";
+    setTimeout(() => {
+        let clickedSelector = null;
+        let playBtn = null;
+        if (typeof cardEl.querySelectorAll === "function") {
+            for (const sel of [
+                'button[aria-label*="Play" i]',
+                'button[aria-label*="Putar" i]',
+                '[role="button"][aria-label*="Play" i]',
+                'button[title*="Play" i]'
+            ]) {
+                for (const cand of cardEl.querySelectorAll(sel)) {
+                    if (!cand.disabled && !_isNonPlayButton(cand)) {
+                        playBtn = cand;
+                        clickedSelector = sel;
+                        break;
+                    }
+                }
+                if (playBtn) break;
+            }
+        }
+
+        if (playBtn) {
+            method = "octave_card_play_btn";
+            _clickElementClean(playBtn);
+        } else {
+            const navTarget = (typeof cardEl.querySelector === "function" ? cardEl.querySelector('a[href]') : null) || cardEl;
+            method = "octave_card_click";
+            clickedSelector = navTarget === cardEl ? "card_el" : "a[href]";
+            _clickElementClean(navTarget);
+
+            setTimeout(() => {
+                const curNp = getNowPlaying("OCTAVE");
+                const curTrack = (curNp && curNp.title ? curNp.title : "").trim().toLowerCase();
+                const curPlaying = _octGetIsPlaying();
+                const curUrl = typeof location !== "undefined" ? location.href : "";
+                if ((curTrack && curTrack !== beforeTrack) || (!beforePlaying && curPlaying)) return;
+                if (!curUrl || curUrl !== beforeUrl || navTarget !== cardEl) {
+                    const pagePlay = _octFindPageMainPlayButton();
+                    if (pagePlay) {
+                        _clickElementClean(pagePlay);
+                        scheduleNowPlayingResync();
+                    }
+                }
+            }, 650);
+        }
+
+        console.log("[AR Music] OCTAVE play_grid_item:", {
+            title: entry.title, method, clickedSelector, beforeTrack
+        });
+        scheduleNowPlayingResync();
+    }, 40);
+
+    _emitPlayResult(true, method, entry);
+    scheduleNowPlayingResync();
+    return { ok: true, method, title: entry.title };
+}
+
 function _getLiveDomLyric(platformOverride) {
     try {
         const plat = platformOverride || detectPlatform();
@@ -1351,6 +1800,11 @@ function _getLiveDomLyric(platformOverride) {
                 'ytmusic-synced-lyrics-line-renderer[aria-current="true"]',
                 '[class*="lyrics" i] [aria-current="true"]',
                 '.lyrics-line[active], yt-formatted-string.active-lyric'
+            ]);
+        } else if (plat === "OCTAVE") {
+            el = _queryFirst(document, [
+                '[class*="lyric" i][class*="active" i]',
+                '[data-active-lyric="true"]'
             ]);
         }
         if (!el) return "";
@@ -1397,6 +1851,35 @@ const ADAPTERS = {
         getNowPlayingMeta: _spGetNowPlayingMeta,
         scanGridItems: _spScanGridItems,
         handlePlayGridItem: _spHandlePlayGridItem
+    },
+    "OCTAVE": {
+        name: "OCTAVE",
+        playPauseSelectors: [
+            '.glass-bar button[aria-label="Play"]',
+            '.glass-bar button[aria-label="Pause"]',
+            'button[aria-label="Play"]',
+            'button[aria-label="Pause"]',
+            'button[aria-label*="Play" i]',
+            'button[aria-label*="Pause" i]'
+        ],
+        nextSelectors: [
+            '.glass-bar button[aria-label="Next"]',
+            'button[aria-label="Next"]',
+            'button[aria-label*="Next" i]',
+            'button[aria-label*="Skip" i]'
+        ],
+        prevSelectors: [
+            '.glass-bar button[aria-label="Previous"]',
+            'button[aria-label="Previous"]',
+            'button[aria-label*="Prev" i]',
+            'button[aria-label*="Back" i]'
+        ],
+        fallbackPlayPause: _octFallbackPlayPause,
+        getIsPlaying: _octGetIsPlaying,
+        getPlaybackProgress: _octGetPlaybackProgress,
+        getNowPlayingMeta: _octGetNowPlayingMeta,
+        scanGridItems: _octScanGridItems,
+        handlePlayGridItem: _octHandlePlayGridItem
     }
 };
 
@@ -1605,7 +2088,10 @@ function connect() {
         const adapter = getActiveAdapter();
 
         if (data.action === "play_pause") {
-            clickVisibleButton(adapter.playPauseSelectors);
+            const clicked = clickVisibleButton(adapter.playPauseSelectors);
+            if (!clicked && typeof adapter.fallbackPlayPause === "function") {
+                adapter.fallbackPlayPause();
+            }
             for (const delay of [100, 350]) {
                 setTimeout(() => {
                     lastState = "";
